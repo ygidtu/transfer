@@ -3,8 +3,8 @@
 一键在远端拉起 FTP / HTTP / SFTP 三种协议的测试服务端，并生成**确定性、可复现**的测试文件集。
 用于传输功能的回归验证与性能基线测量（脚本：`scripts/deploy_transfer_env.py`）。
 
-> 默认目标机：`zym@10.126.126.5`，远端根目录 `/mnt/data1/zhang/transfer_test`。
-> 所有产物都严格位于该目录内（files/ servers/ pid/ logs/ .venv/），不触碰其他路径。
+> 目标机与基础目录通过环境变量 `TRANSFER_TEST_HOST` / `TRANSFER_TEST_USER` / `TRANSFER_TEST_BASE` 提供
+> （刻意不入库）。下文示例中的 `<host>`、`<user>`、`$BASE` 为占位符；所有产物严格位于 $BASE 内。
 
 ---
 
@@ -29,8 +29,9 @@ python3 scripts/deploy_transfer_env.py clean --purge --yes   # ⚠️ 删除远�
 常用变体：
 
 ```bash
-# 换登录方式（默认已适配 zym@10.126.126.5，无需凭据参数）
-python3 scripts/deploy_transfer_env.py --host other.host --user bob --key ~/.ssh/id_work deploy
+# 指定其他目标机/密钥（本机约定用环境变量注入，避免信息入库）
+export TRANSFER_TEST_HOST=<host> TRANSFER_TEST_USER=<user>
+python3 scripts/deploy_transfer_env.py --key ~/.ssh/id_work status
 
 # 追加性能测试用大文件（可重复；幂等复用已有文件）
 python3 scripts/deploy_transfer_env.py deploy --size 64M --size 256M
@@ -52,7 +53,7 @@ python3 scripts/deploy_transfer_env.py deploy --force-restart
 | `pid/` `logs/` | 各服务进程号与日志（`ftp.log` / `http.log`） |
 | **2121** | FTP（pyftpdlib，账号 `test`/`test`，根目录即 `files/`，可读写以支持上传方向测试） |
 | **8081** | HTTP（`python3 -m http.server --directory files/`，纯静态+Range 支持） |
-| （sshd 22） | SFTP —— 复用系统 sshd，无需额外进程；URI 形如 `sftp://zym@host<BASE>/files/x.bin` |
+| （sshd 22） | SFTP —— 复用系统 sshd，无需额外进程；URI 形如 `sftp://<user>@host<BASE>/files/x.bin` |
 
 ## 3. 测试文件集设计（为什么是这些尺寸）
 
@@ -82,34 +83,34 @@ python3 scripts/deploy_transfer_env.py deploy --force-restart
 
 ```bash
 # ① 服务端存活与文件完整性
-ssh zym@10.126.126.5 'ls -lR /mnt/data1/zhang/transfer_test/files | head -30'
+ssh <user>@<host> 'ls -lR $BASE/files | head -30'
 python3 scripts/deploy_transfer_env.py status        # 期望 ftp/http: RUNNING
 
 # ② HTTP 直连可用性（浏览器/curl 均可）
-curl -sI http://10.126.126.5:8081/manifest.json | head -3      # 期望 200
-curl -s http://10.126.126.5:8081/rand_8192.bin | md5sum        # 与 manifest.json 中该文件的 md5 一致
+curl -sI http://<host>:8081/manifest.json | head -3      # 期望 200
+curl -s http://<host>:8081/rand_8192.bin | md5sum        # 与 manifest.json 中该文件的 md5 一致
 
 # ③ FTP 直连（任意 ftp client）
-curl -s --list-only "ftp://test:test@10.126.126.5:2121/" | head
-curl -s "ftp://test:test@10.126.126.5:2121/rand_8192.bin" | md5sum   # 同上应一致
+curl -s --list-only "ftp://test:test@<host>:2121/" | head
+curl -s "ftp://test:test@<host>:2121/rand_8192.bin" | md5sum   # 同上应一致
 
 # ④ SFTP（复用你的 ssh 登录）
-ssh zym@10.126.126.5 'md5sum /mnt/data1/zhang/transfer_test/files/rand_8192.bin'  # 应与 manifest 一致
+ssh <user>@<host> 'md5sum $BASE/files/rand_8192.bin'  # 应与 manifest 一致
 
 # ⑤ 三协议端到端 + md5 校验（一键）
 python3 scripts/deploy_transfer_env.py smoke          # 期望底部 "smoke verdict: ALL PASS"
 
 # ⑥ 服务端日志无异常
-ssh zym@10.126.126.5 'tail -5 /mnt/data1/zhang/transfer_test/logs/*.log'
+ssh <user>@<host> 'tail -5 $BASE/logs/*.log'
 ```
 
 ## 6. CLI 级场景复现（断点续传等，在任意有客户端的机器上）
 
 ```bash
-B=/mnt/data1/zhang/transfer_test   # sftp 侧路径；http/ftp 用对应 URI 前缀
+B=$BASE   # sftp 侧路径；http/ftp 用对应 URI 前缀
 # 制造"真残片"后续传：先写入源文件前4KB到目标同名文件，再执行传输
-ssh zym@10.126.126.5 "head -c 4096 $B/files/rand_8192.bin > /tmp/frag.bin"
-./transfer -i sftp://zym@10.126.126.5$B/files/rand_8192.bin -o /tmp/frag_dir   # 同名目录映射
+ssh <user>@<host> "head -c 4096 $B/files/rand_8192.bin > /tmp/frag.bin"
+./transfer -i sftp://<user>@<host>$B/files/rand_8192.bin -o /tmp/frag_dir   # 同名目录映射
 # 完成后比对：md5sum 与 manifest 一致；日志应出现 "resume ... (head-verified)"
 
 # 同尺寸脏文件重写：目标预置等长异内容后重传，日志应出现 "... rewriting from scratch"

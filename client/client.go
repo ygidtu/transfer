@@ -51,7 +51,7 @@ type Client interface {
 localFileURIIfNeeded 为裸本地路径生成正确的file:// URI；含"://"的远程URI原样返回。
 
 旧实现直接 fmt.Sprintf("file://%s", abs)：Windows下abs形如 C:\Users\...，
-反斜杠+单字母盘符会让url.Parse报 invalid port 而FATAL（v0.2.0在genbox冒烟实测复现）。
+反斜杠+单字母盘符会让url.Parse报 invalid port 而FATAL（Windows实机冒烟测试复现）。
 POSIX输出与旧版逐字节一致（三斜杠形态），零回归。
 */
 func localFileURIIfNeeded(p string) string {

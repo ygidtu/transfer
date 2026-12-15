@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """One-click deploy & management of a multi-protocol transfer test environment over SSH.
 
-Deployed layout on the remote host (default zym@10.126.126.5:/mnt/data1/zhang/transfer_test):
+Target box is configured via TRANSFER_TEST_HOST / TRANSFER_TEST_USER / TRANSFER_TEST_BASE env vars
+(or --host/--user/--base); nothing about any specific machine is hardcoded here on purpose.
+
+Deployed layout under the chosen base directory:
 
     files/            deterministic test data + manifest.json (md5/size per file)
     servers/          uploaded server scripts (gen_files.py, ftp_server.py)
@@ -15,8 +18,7 @@ Protocols:
 Subcommands: deploy | start | stop | status | smoke | clean
 Manual-verification playbook: scripts/testenv/README.md
 
-Login uses system ssh/scp (agent and ~/.ssh/config honoured). Override with
---user/--key/--port; defaults match this project's test box without extra credentials.
+Login uses system ssh/scp (agent and ~/.ssh/config honoured); pass --key/--port as needed.
 """
 
 import argparse
@@ -31,11 +33,23 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 TESTENV_DIR = os.path.join(HERE, "testenv")
 
-DEFAULT_HOST = "10.126.126.5"
-DEFAULT_USER = "zym"
-DEFAULT_BASE = "/mnt/data1/zhang/transfer_test"
+# Target box identity is deliberately NOT hardcoded (privacy: internal hosts/usernames must not
+# enter version control). Provide via environment or flags:
+#   TRANSFER_TEST_HOST / TRANSFER_TEST_USER / TRANSFER_TEST_BASE  (or --host/--user/--base)
+DEFAULT_HOST = os.environ.get("TRANSFER_TEST_HOST", "")
+DEFAULT_USER = os.environ.get("TRANSFER_TEST_USER", "")
+DEFAULT_BASE = os.environ.get("TRANSFER_TEST_BASE", "/srv/transfer_test")
 FTP_PORT, HTTP_PORT = 2121, 8081
-FTP_USER, FTP_PASS = "test", "test"
+FTP_USER, FTP_PASS = "test", "test"  # throwaway fixture credentials for the ephemeral test server only
+
+
+def require_target(host: str, user: str) -> tuple:
+    if not host or not user:
+        raise SystemExit(
+            "no target configured: set TRANSFER_TEST_HOST/TRANSFER_TEST_USER env vars "
+            "(recommended, keeps box identity out of the repo) or pass --host/--user explicitly"
+        )
+    return host, user
 
 
 class Remote:
@@ -86,6 +100,7 @@ class Remote:
 
 
 def remote_of(a):
+    require_target(a.host, a.user)  # 未配置目标机时给出明确指引而不是连到空主机名
     return Remote(a.host, a.user, a.key, a.port, a.base, getattr(a, "dry_run", False))
 
 
