@@ -111,7 +111,8 @@ func clientFromProxy(host, proxy *Proxy, bucket string) (Client, error) {
 	var err error
 	if host.Scheme == "file" {
 		return NewLocal(), nil
-	} else if host.Scheme == "ssh" {
+	} else if host.Scheme == "ssh" || host.Scheme == "sftp" {
+		// sftp:// 是文档与用户习惯写法，与 ssh:// 等价接入同一实现；
 		// 私钥优先级：config的IdentityFile > --rsa/默认链路
 		client = NewSftp(host, proxy, firstNonEmpty(host.IdentityFile, opt.IdRsa), opt.Scp, opt.Concurrent)
 	} else if host.Scheme == "ftp" {

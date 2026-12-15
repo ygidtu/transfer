@@ -148,8 +148,8 @@ func (l *LocalClient) writeAt(reader io.Reader, path string, trunc bool) error {
 	}
 	defer f.Close()
 
-	_, err = io.Copy(f, reader)
-	return err
+	// 大缓冲复制：远端源经pkg/sftp时可触发READ请求流水线化（见copyBufferSize注释）
+	return copyBuffered(f, reader)
 }
 
 /*

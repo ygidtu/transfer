@@ -115,24 +115,58 @@ func (fc *FtpClient) exists(path string) bool {
 	return !os.IsNotExist(err)
 }
 
-// newFile 新建新的ftp文件对象
-func (fc *FtpClient) newFile(path string) (*File, error) {
-	var err error
-	stat, err := fc.Client.List(path)
+/*
+lstat FTP元信息的三级探测（各服务器MLSD/LIST语义差异大，单靠一种会误报不存在）：
+ 1. FileSize(SIZE命令)——对常规文件是权威判定；
+ 2. LIST父目录按basename找条目——覆盖"路径本身是目录"与不支持SIZE的服务端；
+ 3. 直接LIST全路径兜底。
 
-	if len(stat) > 0 && err == nil {
-		for _, i := range stat {
-			if i.Name == filepath.Base(path) {
-				return &File{Path: path, Size: int64(i.Size), ModUnix: i.Time.Unix(), IsFile: i.Type == ftp.EntryTypeFile, client: fc}, nil
+旧实现只有第③级：MLSD语义下列不到自身条目，pyftpdlib上单文件源必然"file does not exist"（smoke实测）。
+*/
+func (fc *FtpClient) lstat(path string) (fs.FileInfo, error) {
+	if path == "" || path == "/" {
+		return fi.FtpFileInfo{Root: true}, nil
+	}
+	base := filepath.Base(path)
+
+	if sz, err := fc.Client.FileSize(path); err == nil && sz >= 0 {
+		return fi.FtpFileInfo{File: &ftp.Entry{Name: base, Size: uint64(sz), Type: ftp.EntryTypeFile}}, nil
+	}
+
+	for _, dir := range []string{filepath.Dir(path), path} {
+		ents, err := fc.Client.List(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if e.Name == base || (e.Name == "." && filepath.Clean(dir) == filepath.Clean(path)) {
+				return fi.FtpFileInfo{File: e}, nil
 			}
 		}
 	}
+	return nil, os.ErrNotExist
+}
 
-	if path != "/" {
-		err = os.ErrNotExist
+// newFile 新建新的ftp文件对象
+func (fc *FtpClient) newFile(path string) (*File, error) {
+	info, err := fc.lstat(path)
+	if err != nil || info == nil {
+		return &File{Path: path, Size: 0, client: fc, IsFile: true}, os.ErrNotExist
 	}
 
-	return &File{Path: path, Size: 0, client: fc, IsFile: true}, err
+	mod := int64(0)
+	size := int64(0)
+	isFile := true
+	if ffi, ok := info.(fi.FtpFileInfo); ok && ffi.File != nil {
+		size = int64(ffi.File.Size)
+		isFile = ffi.File.Type == ftp.EntryTypeFile || ffi.File.Type == ftp.EntryTypeLink
+		mod = ffi.File.Time.Unix()
+	} else if !info.IsDir() {
+		size = info.Size()
+		mod = info.ModTime().Unix()
+	}
+
+	return &File{Path: path, Size: size, ModUnix: mod, IsFile: isFile, client: fc}, nil
 }
 
 // mkdir as name says
@@ -229,20 +263,9 @@ func (fc *FtpClient) getMd5(file *File) error {
 }
 
 /*
-stat 获取服务器上特定文件信息
+stat 获取服务器上特定文件信息（统一走三级探测的lstat）
 @path: 文件路径
 */
 func (fc *FtpClient) stat(path string) (fs.FileInfo, error) {
-	stat, err := fc.Client.List(path)
-	if len(stat) > 0 && err == nil {
-		for _, i := range stat {
-			if i.Name == filepath.Base(path) {
-				return fi.FtpFileInfo{File: i}, nil
-			}
-		}
-	}
-	if path == "/" {
-		return fi.FtpFileInfo{Root: true}, nil
-	}
-	return nil, os.ErrNotExist
+	return fc.lstat(path)
 }

@@ -46,9 +46,15 @@ func (file *File) ShortID() string {
 func (file *File) GetTarget(source, target *File) *File {
 	sourcePath := source.Path
 	if source.IsFile {
-		sourcePath = filepath.Dir(source.Path)
+		sourcePath = filepath.Dir(source.Path) // 单文件源时其Dir可能为"."（远端相对路径场景）
 	}
-	path := strings.Replace(file.Path, sourcePath, "", 1)
+
+	// 旧实现用 strings.Replace(file.Path, sourcePath, "", 1)：当sourcePath为"."时会命中文件名中的
+	// 第一个点（rand_8.bin → rand_8bin），必须改用前缀语义。源前缀不匹配时保持原路径（同旧行为）。
+	path := file.Path
+	if strings.HasPrefix(file.Path, sourcePath) && sourcePath != "" {
+		path = strings.TrimPrefix(file.Path, sourcePath)
+	}
 	path = strings.TrimLeft(path, "/")
 
 	dst := &File{Path: filepath.Join(target.Path, path), IsFile: source.IsFile, client: target.client}

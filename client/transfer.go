@@ -172,9 +172,19 @@ func (transfer *Transfer) Transfer(src *File, dst *File) error {
 		return nil
 	}
 
-	valid, err := transfer.validate(src, dst)
-	if err != nil {
-		log.Warnf("validate %v failed (%v), treating as mismatch", src.Path, err)
+	// 目标不存在时没有可比较的对象：跳过双端校验探测。
+	// 旧行为会先对源做MD5（<10MB时为整份网络/磁盘读取）再和一个必然缺失的目标比对失败，
+	// 等于首传前静默多读一遍全部数据；此处短路后直接进入传输分支。存在性只探测一次复用。
+	exists := dst.Exists()
+	valid := false
+	if exists {
+		var verr error
+		valid, verr = transfer.validate(src, dst)
+		if verr != nil {
+			log.Warnf("validate %v failed (%v), treating as mismatch", src.Path, verr)
+		}
+	} else {
+		log.Debugf("target %v absent; skipping checksum probes", dst.Path)
 	}
 
 	if !valid {
@@ -182,9 +192,8 @@ func (transfer *Transfer) Transfer(src *File, dst *File) error {
 			log.Fatalf("the aws only can transfer data with local, not %v %v", src.Source(), dst.Source())
 		}
 
-		if !dst.Exists() && filepath.Dir(dst.Path) != "/" {
-			err = dst.MkParent()
-			if err != nil {
+		if !exists && filepath.Dir(dst.Path) != "/" {
+			if mkErr := dst.MkParent(); mkErr != nil {
 				return fmt.Errorf("failed to create directory for %v", dst.Path)
 			}
 		}

@@ -13,6 +13,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - S3 multipart upload for large objects
 - Per-request deadlines for sftp reads (silent half-open connection hardening)
 
+## [0.2.3] - 2026-12-15
+
+### Added
+
+- **Test environment one-click deployer** (`scripts/deploy_transfer_env.py` + `scripts/testenv/`):
+  brings up FTP (pyftpdlib, bootstrapped in an isolated venv when the system python lacks pip),
+  static HTTP and SFTP servers on a remote test box under a single base directory, generates
+  deterministic seeded fixtures with a checksum manifest — including a "twin pair" whose heads
+  and tails are identical by design to exercise >10 MiB head+tail checksum semantics — and runs
+  an md5-verified three-protocol smoke matrix with throughput reporting. Manual verification
+  playbook: `scripts/testenv/README.md`.
+
+### Changed
+
+- **Download throughput on high-latency links**: all file copies now use a shared 512 KiB
+  buffer instead of `io.Copy`'s default 32 KiB (`copyBuffered`). Because pkg/sftp splits
+  oversized read buffers into multiple concurrent READ requests that overlap round trips,
+  this lifts the serial single-stream ceiling (~32 KB/RTT) by up to ~16x on RTT-bound links;
+  local-loopback behavior is expected unchanged. *Real-link multiplier pending benchmarking.*
+
+### Fixed / improved efficiency
+
+- **Hidden double-read on first transfers eliminated**: when the target does not exist, both-side
+  checksum probes are skipped entirely (previously the source was fully read — over the network
+  for sub-10 MB files — just to fail an impossible comparison). Target existence is probed once
+  and reused. Data semantics unchanged; existing-target validation path untouched.
+
+The following protocol-level defects were surfaced by bringing up the new test environment and
+are fixed in this release (all reproduced end-to-end before/after):
+
+- **HTTP client mode could not talk to third-party static servers at all**: it `os.Stat()`ed the
+  remote path locally (fatal when absent — review item H8), derived its "root" from the whole URI
+  path and then shredded file paths with cutset-based `strings.TrimLeft` until Path became empty,
+  and required a proprietary `/list` JSON endpoint. Now: credential-free base-URL semantics,
+  root fixed to "/", HEAD-probe size fallback for plain static servers (review README example
+  finally works). Paired transfer-server mode keeps serving/using its own endpoints.
+- **FTP single-file sources failed with "file does not exist"** against MLSD-style servers: stat
+  relied solely on listing the full path, which such servers don't echo. Replaced by a three-tier
+  probe (SIZE command → parent-dir LIST match → direct LIST). Also fixes metadata used for
+  resume offsets and upload-side checks.
+- **Path mapping corrupted relative single-file names**: `GetTarget` used
+  `strings.Replace(path, Dir(...), "", 1)`; when the source dir is "." this ate the first dot of
+  the filename (`rand_8.bin` → `rand_8bin`). Prefix semantics with fallback now.
+- **`sftp://` URIs rejected** although all documentation uses them: registered as an alias of
+  `ssh://`.
+- Leaked `/list` response body in the HTTP client (connection reuse starvation under load).
+
+### Verified
+
+- Old-vs-new binary parity across a scenario matrix (file→dir, nested/unicode/space paths,
+  same-size dirty rewrite, fragment resume): outputs byte-identical (`diff -r` clean).
+- New regression tests: copy-buffer boundary sizes incl. random content; large-buffer fault
+  injection through `retryReader`; absent-target probe-skip assertions (both directions);
+  full suite green under `-race`.
+- Three-protocol smoke against the deployed test environment (10.126.126.5): **9/9 PASS** with
+  md5 verification; measured baseline on that link: sftp ≈ 1.1 MB/s, ftp ≈ 0.7–1.3 MB/s,
+  http ≈ 0.7 MB/s (single stream — the range-parallel engine in [Unreleased] targets exactly this).
+
 ## [0.2.2] - 2026-12-15
 
 ### Added

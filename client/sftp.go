@@ -398,8 +398,8 @@ func (cliConf *SftpClient) writeAt(reader io.Reader, path string, trunc bool) er
 	}
 	defer f.Close()
 
-	_, err = io.Copy(f, reader)
-	return err
+	// 与本地目标同策略：统一大缓冲复制（读侧远端时可流水线化，写侧减少往返）
+	return copyBuffered(f, reader)
 }
 
 /*
