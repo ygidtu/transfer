@@ -1,13 +1,16 @@
 package client
 
 import (
+	"bytes"
 	"fmt"
 	"github.com/k0kubun/go-ansi"
 	"github.com/schollz/progressbar/v3"
 	"github.com/ygidtu/transfer/base"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,6 +50,79 @@ type Transfer struct {
 	target     *File                    // 目标文件
 	bar        *progressbar.ProgressBar // 传输进度条
 	concurrent int                      // 并行数量
+	state      *StateStore              // 续传状态账本，可为nil（降级为无账本旧行为）
+}
+
+/*
+decideWrite 根据源/目标大小与"目标是否确为源的头部残片"决定写入方式。
+
+  - dst为空 → 全新写入（append到空文件等价于覆写）。
+  - src<=dst（含同尺寸但校验不等）→ 截断重写(H2：旧实现会append翻倍损坏)。
+  - prefixOK且dst>0 → 从dst.Size续传。prefixOK由调用方现场比对两端头部字节得出，
+    不信任任何历史记录——"我们记过账"不等于"目标是我们留下的残片"(E2E曾复现盲信
+    partial记录导致追加损坏)。存量老用户的真中断残片因头段一致同样能安全续传。
+  - 其余（目标是别的来源的文件）→ 截断重写并告警。
+*/
+func decideWrite(srcSize, dstSize int64, prefixOK bool) (resumeFrom int64, trunc bool) {
+	switch {
+	case dstSize <= 0:
+		return 0, false
+	case srcSize <= dstSize || !prefixOK:
+		return 0, true
+	default:
+		return dstSize, false
+	}
+}
+
+// prefixProbeBytes 续传前校验目标残片时，从两端各读取的比对字节数。
+// 取8KB：足以识别"目标是别的文件/旧版本源"的绝大多数情形，代价可忽略（两次小范围读）。
+const prefixProbeBytes = 8192
+
+/*
+samePrefixBytes 比较src与dst的前n字节是否一致；任一读取失败视为不一致（宁可重写不可损坏）。
+仅在 0<dst.Size<src.Size 时调用，因此两端都保证有n字节可读。
+*/
+func samePrefixBytes(src, dst *File, n int64) bool {
+	ra, err := src.Reader(0)
+	if err != nil {
+		log.Warnf("resume check: cannot read source head (%v)", err)
+		return false
+	}
+	defer ra.Close()
+
+	rb, err := dst.Reader(0)
+	if err != nil {
+		log.Warnf("resume check: cannot read target head (%v)", err)
+		return false
+	}
+	defer rb.Close()
+
+	bufA, bufB := make([]byte, n), make([]byte, n)
+	if _, err := io.ReadFull(ra, bufA); err != nil {
+		log.Warnf("resume check: short read on source head (%v)", err)
+		return false
+	}
+	if _, err := io.ReadFull(rb, bufB); err != nil {
+		log.Warnf("resume check: short read on target head (%v)", err)
+		return false
+	}
+	return bytes.Equal(bufA, bufB)
+}
+
+// stateSkipOK 判断能否走"零读取快速跳过"：账本标记done、源签名(size+mtime)未变、目标大小吻合。
+// 任一信息缺失（如源mtime未知）都退回完整校验路径，宁可多算不可错跳。
+func (transfer *Transfer) stateSkipOK(key string, src, dst *File, rec FileRecord) bool {
+	if transfer.state == nil || rec.Status != RecordDone {
+		return false
+	}
+	if rec.SrcSize != src.Size || rec.DstSize != src.Size {
+		return false
+	}
+	// 源签名含mtime时才允许跳过；双方任一为0(未知)则保守校验
+	if rec.SrcModUnix == 0 || src.ModUnix == 0 || rec.SrcModUnix != src.ModUnix {
+		return false
+	}
+	return dst.Size == src.Size && dst.IsFile
 }
 
 // Describe 更改进度条指示文本
@@ -87,7 +163,19 @@ Transfer 开始传输文件
 */
 func (transfer *Transfer) Transfer(src *File, dst *File) error {
 	log.Debugf("transfer %v -> %v", src.Path, dst.Path)
+
+	// 快速跳过：账本已记录该传输完成且源/目标签名未变，免去双端MD5的全量读取
+	key := transferKey(src, dst)
+	if rec, ok := transfer.state.Get(key); ok && transfer.stateSkipOK(key, src, dst, rec) {
+		log.Debugf("skip %v: verified by state ledger", src.Path)
+		transfer.bar.Add(int(src.Size))
+		return nil
+	}
+
 	valid, err := transfer.validate(src, dst)
+	if err != nil {
+		log.Warnf("validate %v failed (%v), treating as mismatch", src.Path, err)
+	}
 
 	if !valid {
 		if dst.Source() == Aws && src.Source() != Local || src.Source() == Aws && dst.Source() != Local {
@@ -101,13 +189,22 @@ func (transfer *Transfer) Transfer(src *File, dst *File) error {
 			}
 		}
 
-		trunc := src.Size < dst.Size
-		resumeFrom := int64(0)
-
+		// 续传前先验证目标真的是源的头部残片，盲信大小或历史账本都可能追加损坏(E2E实证)
+		prefixOK := true // src<=dst或dst为空时不需要校验
 		if src.Size > dst.Size && dst.Size > 0 {
-			log.Warnf("resume file from %d", dst.Size)
-			resumeFrom = dst.Size
-			_ = transfer.bar.Add(int(dst.Size))
+			prefixOK = samePrefixBytes(src, dst, prefixProbeBytes)
+		}
+
+		resumeFrom, trunc := decideWrite(src.Size, dst.Size, prefixOK)
+		if resumeFrom > 0 {
+			log.Infof("resume %v from %d (head-verified)", dst.Path, resumeFrom)
+			_ = transfer.bar.Add(int(resumeFrom))
+		} else if trunc && dst.Size > 0 {
+			if !prefixOK {
+				log.Warnf("target %v is not a fragment of the source (src=%d dst=%d), rewriting", src.Path, src.Size, dst.Size)
+			} else {
+				log.Warnf("checksum mismatch for %v (src=%d dst=%d), rewriting from scratch", src.Path, src.Size, dst.Size)
+			}
 		}
 
 		if dst.Source() == Aws {
@@ -134,6 +231,14 @@ func (transfer *Transfer) Transfer(src *File, dst *File) error {
 			}
 		}
 
+		// 完成：落done记录，供下轮快速跳过
+		if transfer.state != nil {
+			transfer.state.Set(key, FileRecord{
+				Status: RecordDone, Src: fmt.Sprintf("%s:%s", src.Source(), src.Path),
+				SrcSize: src.Size, SrcModUnix: src.ModUnix, DstSize: src.Size, SrcMd5: src.Md5,
+			})
+		}
+
 	} else {
 		transfer.bar.Add(int(src.Size))
 	}
@@ -152,6 +257,7 @@ func (transfer *Transfer) Start() {
 	var wg sync.WaitGroup
 
 	taskChan := make(chan *File)
+	var failed int32 // 本轮失败的传输数，决定结束后是否保留账本
 	for i := 0; i < transfer.concurrent; i++ {
 		wg.Add(1)
 		go func() {
@@ -165,6 +271,7 @@ func (transfer *Transfer) Start() {
 
 				transfer.Describe(f.ID)
 				if err := transfer.Transfer(f, transfer.GetTarget(f)); err != nil {
+					atomic.AddInt32(&failed, 1)
 					base.SugaredLog.Warn(err)
 				}
 			}
@@ -176,6 +283,20 @@ func (transfer *Transfer) Start() {
 	if err != nil {
 		base.SugaredLog.Fatal(err)
 	}
+
+	// 过滤账本保留名条目（本次及历史运行可能把state.json落在源目录里），避免把它当数据同步走
+	filtered := files.Files[:0]
+	total := int64(0)
+	for _, f := range files.Files {
+		if IsLedgerEntry(f) {
+			log.Debugf("skip ledger entry %v", f.Path)
+			continue
+		}
+		filtered = append(filtered, f)
+		total += f.Size
+	}
+	files.Files, files.Total = filtered, total
+
 	transfer.bar = bytesBar(files.Total, "transfer")
 	log.Debugf("prepare to transfer %d files", len(files.Files))
 	for i, f := range files.Files {
@@ -185,5 +306,13 @@ func (transfer *Transfer) Start() {
 	close(taskChan)
 	wg.Wait()
 	_ = transfer.bar.Close()
+
+	// 生命周期收尾：整轮全部成功则删除账本，目录不留垃圾；有失败则保留给下轮续传/重试
+	if failed > 0 {
+		log.Warnf("%d file(s) failed this run, ledger kept for the next attempt", failed)
+	} else {
+		transfer.state.Cleanup()
+	}
+
 	fmt.Println()
 }

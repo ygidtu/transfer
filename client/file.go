@@ -10,13 +10,19 @@ import (
 
 // File is used to kept file path and size
 type File struct {
-	Path   string // 文件路径
-	Size   int64  // 文件大小
-	IsFile bool   // 是否为文件
-	IsLink bool   // 是否为软连接
-	ID     string // 文件传输id
-	Md5    string // 文件的md5，文件过大时为头尾md5
-	client Client // 文件的来源客户端
+	Path    string // 文件路径
+	Size    int64  // 文件大小
+	IsFile  bool   // 是否为文件
+	IsLink  bool   // 是否为软连接
+	ID      string // 文件传输id
+	Md5     string // 文件的md5，文件过大时为头尾md5
+	ModUnix int64  `json:",omitempty"` // 源文件修改时间(unix秒)，0表示未知；用于续传状态账本的源签名比对
+	client  Client // 文件的来源客户端
+}
+
+// Name 返回文件的基础名称（不含目录部分）
+func (file *File) Name() string {
+	return filepath.Base(file.Path)
 }
 
 // FileList connect list of files

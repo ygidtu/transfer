@@ -51,6 +51,16 @@ func (hc *HttpClient) URL() string {
 }
 
 /*
+applyAuth 用端点凭证设置Basic认证，使config/环境变量注入的用户名密码对http端点同样生效
+（URI内嵌user:pass的场景net/http会自动处理，此处值相同、手动header优先，无冲突）。
+*/
+func (hc *HttpClient) applyAuth(req *http.Request) {
+	if hc.host != nil && hc.host.Username != "" {
+		req.SetBasicAuth(hc.host.Username, hc.host.Password)
+	}
+}
+
+/*
 newResp 获取链接地址的response信息
 @url: 目标链接地址
 */
@@ -59,6 +69,7 @@ func (hc *HttpClient) newResp(url string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
+	hc.applyAuth(req)
 
 	if req.Response != nil {
 		if req.Response.StatusCode == http.StatusNotFound {
@@ -448,6 +459,7 @@ func (hc *HttpClient) reader(path string, offset int64) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
+	hc.applyAuth(req)
 
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	resp, err := client.Do(req)
@@ -474,6 +486,7 @@ func (hc *HttpClient) writeAt(reader io.Reader, path string, trunc bool) error {
 	if err != nil {
 		return err
 	}
+	hc.applyAuth(req)
 
 	client := &http.Client{}
 	if hc.transport != nil {

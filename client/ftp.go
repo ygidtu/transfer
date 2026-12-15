@@ -90,13 +90,13 @@ func (fc *FtpClient) listFiles(file *File) (FileList, error) {
 			if e.Type == ftp.EntryTypeFile {
 				files.Files = append(
 					files.Files,
-					&File{Path: e.Name, Size: int64(e.Size), IsFile: true, client: fc},
+					&File{Path: e.Name, Size: int64(e.Size), ModUnix: e.Time.Unix(), IsFile: true, client: fc},
 				)
 				files.Total += int64(e.Size)
 			} else if e.Type == ftp.EntryTypeLink {
 				files.Files = append(
 					files.Files,
-					&File{Path: e.Name, Size: int64(e.Size), IsFile: true, client: fc},
+					&File{Path: e.Name, Size: int64(e.Size), ModUnix: e.Time.Unix(), IsFile: true, client: fc},
 				)
 				files.Total += int64(e.Size)
 			}
@@ -123,7 +123,7 @@ func (fc *FtpClient) newFile(path string) (*File, error) {
 	if len(stat) > 0 && err == nil {
 		for _, i := range stat {
 			if i.Name == filepath.Base(path) {
-				return &File{Path: path, Size: int64(i.Size), IsFile: i.Type == ftp.EntryTypeFile, client: fc}, nil
+				return &File{Path: path, Size: int64(i.Size), ModUnix: i.Time.Unix(), IsFile: i.Type == ftp.EntryTypeFile, client: fc}, nil
 			}
 		}
 	}
@@ -184,40 +184,47 @@ getMd5 获取服务器上小文件的完整md5和大文件的头尾md5
 @file: 服务器上文件对象
 */
 func (fc *FtpClient) getMd5(file *File) error {
-	if stat, err := fc.stat(file.Path); !os.IsNotExist(err) {
-		var data []byte
+	stat, err := fc.stat(file.Path)
+	if os.IsNotExist(err) || stat == nil {
+		return nil
+	}
+
+	var data []byte
+	if stat.Size() < fileSizeLimit {
 		r, err := fc.reader(file.Path, 0)
 		if err != nil {
 			return err
 		}
-		if stat.Size() < fileSizeLimit {
-			data, err = io.ReadAll(r)
-			if err := r.Close(); err != nil {
-				return err
-			}
-		} else {
-			data = make([]byte, capacity)
-			_, err = r.Read(data[:capacity/2])
-			if err != nil {
-				return err
-			}
-			if err := r.Close(); err != nil {
-				return err
-			}
-			r, err = fc.reader(file.Path, stat.Size()-capacity/2)
-			if err != nil {
-				return err
-			}
-			if err := r.Close(); err != nil {
-				return err
-			}
-		}
+		defer r.Close()
+		data, err = io.ReadAll(r)
 		if err != nil {
 			return err
 		}
+	} else {
+		// ReadFull确保头尾各读满capacity/2字节；尾部chunk此前缺失读取导致大文件校验恒不相等(H1)
+		data = make([]byte, capacity)
 
-		file.Md5 = fmt.Sprintf("%x", md5.Sum(data))
+		r, err := fc.reader(file.Path, 0)
+		if err != nil {
+			return err
+		}
+		_, readErr := io.ReadFull(r, data[:capacity/2])
+		r.Close()
+		if readErr != nil {
+			return readErr
+		}
+
+		tail, err := fc.reader(file.Path, stat.Size()-capacity/2)
+		if err != nil {
+			return err
+		}
+		defer tail.Close()
+		if _, err := io.ReadFull(tail, data[capacity/2:]); err != nil {
+			return err
+		}
 	}
+
+	file.Md5 = fmt.Sprintf("%x", md5.Sum(data))
 	return nil
 }
 

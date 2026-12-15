@@ -29,7 +29,7 @@ func (l *LocalClient) connect() error { return nil }
 func (l *LocalClient) close() error { return nil }
 
 /*
-getMd5 计算本地小文件的完成md5，大文件的头尾md5
+getMd5 计算本地小文件的完整md5，大文件的头尾md5
 @file: 本地文件的路径
 */
 func (l *LocalClient) getMd5(file *File) error {
@@ -37,37 +37,31 @@ func (l *LocalClient) getMd5(file *File) error {
 	if os.IsNotExist(err) {
 		return err
 	}
-	var data []byte
-	// 文件小于10M
+
 	f, err := os.Open(file.Path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
+	var data []byte
 	if stat.Size() < fileSizeLimit {
 		data, err = io.ReadAll(f)
 		if err != nil {
 			return err
 		}
 	} else {
-		// 文件大于10M，则从头尾各取一部分机选MD5
+		// 文件大于10M，则从头尾各取一部分计算MD5；复用同一句柄并统一用ReadAt避免fd泄漏与短读
 		data = make([]byte, capacity)
-		f, err := os.Open(file.Path)
-
-		_, err = f.Read(data[:capacity/2])
-		if err != nil {
+		if _, err := f.ReadAt(data[:capacity/2], 0); err != nil {
 			return err
 		}
-		_, err = f.ReadAt(data[capacity/2:], stat.Size()-capacity/2)
-		if err != nil {
+		if _, err := f.ReadAt(data[capacity/2:], stat.Size()-capacity/2); err != nil && err != io.EOF {
 			return err
 		}
 	}
 
-	if data != nil {
-		file.Md5 = fmt.Sprintf("%x", md5.Sum(data))
-	}
+	file.Md5 = fmt.Sprintf("%x", md5.Sum(data))
 	return nil
 }
 
@@ -97,7 +91,7 @@ newFile 生成本地文件对象
 func (l *LocalClient) newFile(path string) (*File, error) {
 	stat, err := os.Stat(path)
 	if !os.IsNotExist(err) {
-		return &File{Path: path, Size: stat.Size(), IsFile: !stat.IsDir(), client: l}, nil
+		return &File{Path: path, Size: stat.Size(), ModUnix: stat.ModTime().Unix(), IsFile: !stat.IsDir(), client: l}, nil
 	}
 	return &File{Path: path, Size: 0, IsFile: false, client: l}, nil
 }
@@ -189,10 +183,11 @@ func (l *LocalClient) listFiles(file *File) (FileList, error) {
 			}
 			if info != nil && !info.IsDir() {
 				files.Files = append(files.Files, &File{
-					Path:   p,
-					Size:   info.Size(),
-					IsFile: !info.IsDir(),
-					client: l,
+					Path:    p,
+					Size:    info.Size(),
+					ModUnix: info.ModTime().Unix(),
+					IsFile:  !info.IsDir(),
+					client:  l,
 				})
 
 				files.Total += info.Size()
