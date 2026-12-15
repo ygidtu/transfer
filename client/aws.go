@@ -55,16 +55,16 @@ func (asc *AwsS3Client) connect() error {
 
 	userHome, err := os.UserHomeDir()
 	if err != nil {
-		log.Fatalf("failed to get user  home directory: %v", err)
+		return fmt.Errorf("failed to get user home directory: %v", err)
 	}
 	credentials := filepath.Join(userHome, ".aws/credentials")
 	if _, err := os.Stat(credentials); os.IsNotExist(err) {
-		log.Fatalf("aws credential do not exists: %v", err)
+		return fmt.Errorf("aws credential do not exists: %s", credentials)
 	}
 
 	cfgFile, err := ini.Load(credentials)
 	if err != nil {
-		log.Fatalf("failed to read file: %v", err)
+		return fmt.Errorf("failed to read file: %v", err)
 	}
 
 	if asc.Host == nil {
@@ -77,7 +77,7 @@ func (asc *AwsS3Client) connect() error {
 	}
 
 	if !cfgFile.HasSection(asc.Host.Host) {
-		log.Fatalf("do no have profile for %v", asc.Host.Host)
+		return fmt.Errorf("do no have profile for %v", asc.Host.Host)
 	}
 
 	cfg, err := config.LoadDefaultConfig(context.TODO(), config.WithSharedConfigProfile(asc.Host.Host))
@@ -264,16 +264,18 @@ func (asc *AwsS3Client) writeAt(_ io.Reader, _ string, _ bool) error {
 
 // write 写出完整文件
 func (asc *AwsS3Client) write(reader io.ReadSeeker, path string) error {
-	if asc.mkParent(path) == nil {
-		_, err := asc.client.PutObject(context.TODO(), &s3.PutObjectInput{
-			Bucket: aws.String(asc.Bucket),
-			Key:    aws.String(path),
-			Body:   reader,
-		})
-
+	// 修复反转逻辑：旧写法 `if mkParent()==nil {...}; return nil` 在mkParent失败时会
+	// "报成功但不上传"。当前mkdir是空实现（恒nil）掩盖了它，此处按正确语义提前返回错误。
+	if err := asc.mkParent(path); err != nil {
 		return err
 	}
-	return nil
+
+	_, err := asc.client.PutObject(context.TODO(), &s3.PutObjectInput{
+		Bucket: aws.String(asc.Bucket),
+		Key:    aws.String(path),
+		Body:   reader,
+	})
+	return err
 }
 
 // stat 列出目标文件的信息

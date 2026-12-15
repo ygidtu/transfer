@@ -60,7 +60,9 @@ func main() {
 		base.SugaredLog.Fatal("please set source file/directory")
 	}
 
-	if opt.Target == "" {
+	// --server模式只提供目录服务，不参与任何输出端写入——豁免target必填（2026-12-15修复：
+	// 旧gate无条件要求-o，导致配对服务端命令必须塞一个无意义的占位路径）
+	if opt.Target == "" && opt.Server == "" {
 		base.SugaredLog.Fatal("please set target file/directory")
 	}
 

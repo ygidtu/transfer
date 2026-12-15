@@ -83,15 +83,6 @@ func (hc *HttpClient) newResp(url string) (io.ReadCloser, error) {
 	}
 	hc.applyAuth(req)
 
-	if req.Response != nil {
-		if req.Response.StatusCode == http.StatusNotFound {
-			return nil, os.ErrNotExist
-		}
-		if req.Response.StatusCode == http.StatusNotModified {
-			return nil, os.ErrPermission
-		}
-	}
-
 	client := &http.Client{}
 	if hc.transport != nil {
 		client.Transport = hc.transport
@@ -100,6 +91,15 @@ func (hc *HttpClient) newResp(url string) (io.ReadCloser, error) {
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
+	}
+	// 修复：旧实现在Do之前检查req.Response（恒为nil的死代码），拿到真实resp后却从不看状态码——
+	// 404/5xx的响应体被当正常数据用：exists()对不存在的路径恒真、getMd5把错误页文本当md5。
+	// ≥400一律转为带状态的error（排空并关闭body防连接泄漏）；调用方语义随之正确：
+	// exists→false、校验/列举失败走既有的mismatch回退路径，不会损坏数据只会多做功。
+	if resp.StatusCode >= 400 {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10)) //nolint:errcheck
+		resp.Body.Close()
+		return nil, fmt.Errorf("http %s returned %s", url, resp.Status)
 	}
 	return resp.Body, nil
 }
@@ -334,18 +334,18 @@ func (hc *HttpClient) listFiles(file *File) (FileList, error) {
 	}
 
 	var files FileList
-	u, err := hc.newResp(fmt.Sprintf("%s/list", hc.URL()))
-	if err != nil {
-		return files, err
-	}
-	content, readErr := io.ReadAll(u)
-	u.Close() // 修复既有连接泄漏：/list响应体必须关闭
+	// /list探测失败（传输错误或≥400状态）不再是致命错——配套server不存在该端点时，
+	// 这正是要走"第三方静态源+单文件回退"的信号。仅当拿到合法JSON清单才直接返回。
+	if u, err := hc.newResp(fmt.Sprintf("%s/list", hc.URL())); err == nil {
+		content, readErr := io.ReadAll(u)
+		u.Close() // 修复既有连接泄漏：/list响应体必须关闭
 
-	if readErr == nil && json.Unmarshal(content, &files) == nil {
-		for _, f := range files.Files {
-			f.client = hc
+		if readErr == nil && json.Unmarshal(content, &files) == nil {
+			for _, f := range files.Files {
+				f.client = hc
+			}
+			return files, nil
 		}
-		return files, nil
 	}
 
 	// 回退：对端不是配套transfer server（无/list JSON协议，返回404/HTML）时，
@@ -528,9 +528,17 @@ func (hc *HttpClient) reader(path string, offset int64) (io.ReadCloser, error) {
 	hc.applyAuth(req)
 
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	u2 := req.URL.String()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
+	}
+	// 与newResp同一原则：4xx/5xx的body（可能是错误页HTML）绝不能当文件数据流出。
+	// Range不可满足(416)等场景在此显式失败，而不是把空/垃圾流交给上层写出"成功"的文件。
+	if resp.StatusCode >= 400 {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10)) //nolint:errcheck
+		resp.Body.Close()
+		return nil, fmt.Errorf("http %s returned %s", u2, resp.Status)
 	}
 	return resp.Body, nil
 }

@@ -29,13 +29,38 @@ git tree they were built from (see `--version` output for the git hash).
   secrets out of argv, process lists and percent-encoded URIs; passwords are never logged. Non-IP
   host tokens resolve through `HostName` like ssh aliases. URI-inline credentials always win, so
   existing usage is unaffected. See README §3.
+- **Proxy / jump-host support, configurable per endpoint**: a `Proxy <uri>` directive inside any
+  Host block of the credentials config (resolved highest priority), then `-x/--proxy`, then the new
+  `$TRANSFER_PROXY` global fallback; nothing configured means direct connections exactly as before.
+  Proxy endpoints themselves go through the same credential completion, so a bare jump URI can be
+  fully credentialed from config/env. Accepted schemes are endpoint-dependent (ssh/sftp: `ssh://`
+  or `socks5://`; http/S3: http(s) proxies) and mismatches fail loudly instead of silently going
+  direct. Malformed proxy URIs error without ever echoing the URI text. See README → Proxies.
+- **Chinese documentation**: full translation (`README.zh-CN.md`) with a language switcher in both
+  files; the English README was restructured around concepts → credentials/proxies → options →
+  password-free example gallery built on config aliases, and every command/example is verified to
+  be runnable against the documented configuration.
+- **In-process E2E test harness for proxy paths** (and HTTP status semantics): a minimal SOCKS5
+  relay stub plus an in-memory SSH+SFTP server let the socks5 branch, jump-host wiring, unreachable-
+  proxy fail-fast and http transport-proxy assembly run as repeatable unit tests on any machine —
+  no external hosts required.
 - **sftp resilience**:
   - read streams auto-reconnect and resume from the consumed offset on network drops (exponential
     backoff, bounded give-up) — flaky-network downloads survive without manual re-runs and
     progress never rewinds;
   - session-level re-dial when the whole SSH transport dies mid-transfer (serialized across
     workers with an in-lock liveness probe), healing even hard disconnects transparently;
-  - OpenSSH-style keepalive probes every 15 s against NAT/firewall idle drops.
+  - OpenSSH-style keepalive probes every 15 s against NAT/firewall idle drops, bound to their own
+    connection instance at spawn so stale instances exit within one interval instead of drifting.
+- **OpenSSH `~/.ssh/config` compatibility (last-resort discovery)**: when nothing higher in the
+  chain matches, host aliases resolve through your existing OpenSSH configuration — so an alias that
+  already works for ssh (`sftp://ss/...`) works here with zero duplication. Because that file is
+  written for OpenSSH, it alone gets a tolerant parse mode (unknown directives skipped under
+  `--debug` instead of failing the run): Host/HostName/User/Port/IdentityFile map as usual and a
+  single-hop `ProxyJump <host>[:port]` becomes the equivalent per-host `ssh://` Proxy entry;
+  multi-hop chains are reported and ignored rather than guessed, parsing stops at the first `Match`
+  so conditional sections can never leak onto other hosts, and dedicated transfer files keep their
+  strict fatal-on-typo semantics untouched.
 - **Multi-protocol test environment deployer** (`scripts/`, playbook: `scripts/testenv/README.md`):
   one command provisions FTP (isolated venv), static HTTP and SFTP servers on a remote box with
   deterministic seeded fixtures plus an md5 manifest, then runs an md5-verified three-protocol
@@ -89,6 +114,31 @@ Data-integrity, crash and protocol bugs:
   URIs now, POSIX output byte-identical to before (regression-tested).
 - **Hidden double download eliminated**: transfers to absent targets skip both-side checksum probes;
   measured ~2.8× faster first pull of sub-10 MiB files on a bandwidth-capped link.
+- **`--proxy/-x` never actually took effect for sftp**: `NewSftp` accepted the proxy argument but
+  silently dropped it into nothing (field always nil), so every connection dialed direct — found by
+  live debugging, fixed with a relay-carried E2E test that fails if the wiring regresses. Same pass
+  removed the double handshake both ssh and ftp performed (constructors connected *and* callers
+  re-connected; ftp also leaked one ServerConn per extra connect), and bound keepalive instances to
+  their own connection so reconnects no longer orphan immortal goroutines.
+- **Default ssh key lookup was Windows-broken**: it built the path from `os.Getenv("HOME")`, which
+  does not exist there — yielding a relative `.ssh/id_rsa` that silently disabled public-key auth.
+  Now resolved through the platform-aware home (`%USERPROFILE%\.ssh\id_rsa` on Windows), regression-
+  tested cross-platform. While fixing: ssh username defaulting moved *after* config/env completion
+  (the eager OS-user fallback inside `CreateProxy` had made a Host block's `User` and
+  `TRANSFER_USERNAME` permanently ineffective for ssh endpoints), and undefined `${VAR}` in
+  password/port/identityfile now warns by name instead of silently emptying the field.
+- **CLI gate swallowed nothing but also demanded nothing sensible**: `--server` mode required an `-o`
+  target it never uses (fatal before its own branch ran); the exemption is real now, enforced at both
+  CLI and library level with tests — plus the server-mode startup path no longer swallows client-
+  creation errors.
+- **Systematic review sweep of every backend** (all crash-class items fixed, each regression-tested):
+  local directory walk dereferenced nil FileInfo on stat failures whenever `--skip` was set; HTTP
+  responses were never status-checked (a missing file "existed", error pages became checksums) —
+  now ≥400 is a hard error while the third-party `/list` fallback path stays intact by design test;
+  sftp SCP mode leaked one SSH session per connect by building two clients and discarding the first;
+  aws `write()` reported success when its parent-directory step failed, four `log.Fatalf` sites in
+  connection setup bypassed unified error handling (all now returned), and a misuse guard inside a
+  worker no longer kills the whole process for one bad file pair.
 
 ### Verified
 

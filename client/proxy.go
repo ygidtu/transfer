@@ -3,7 +3,6 @@ package client
 import (
 	"fmt"
 	"net/url"
-	"os/user"
 	"strings"
 )
 
@@ -57,16 +56,10 @@ func CreateProxy(proxy string) (*Proxy, error) {
 		p.Path = "/"
 	}
 
-	if p.Scheme == "ssh" && p.Username == "" {
-		user, err := user.Current()
-		if err != nil {
-			return p, err
-		}
-		p.Username = user.Username
-
-		if p.Port == "0" {
-			p.Port = "22"
-		}
+	// ssh端口兜底保留在此；但"用户名缺省为OS当前用户"已移出——它必须排在 config/环境变量补全之后，
+	// 见 hostconf.go 的 applyDefaultSSHUser（提前默认会让 Host块的 User 与 TRANSFER_USERNAME 永远失效）。
+	if p.Scheme == "ssh" && p.Port == "" {
+		p.Port = "22"
 	}
 
 	return p, nil
