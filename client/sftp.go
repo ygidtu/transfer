@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,9 +22,41 @@ type SftpClient struct {
 	Proxy      *Proxy       // ssh支持的socks或者ssh代理
 	sshClient  *ssh.Client  //ssh client
 	sftpClient *sftp.Client //sftp client
+	reconnMu   sync.Mutex   // 会话重建串行化（并发worker共享连接时的断线自愈）
 	SCP        bool         // 是否通过scp模式传输文件，scp模式不可单文件续传
 	rsa        string       // rsa秘钥文件
 	Concurrent int          // 传输的线程数
+
+	// 可注入缝（测试用；生产路径为nil时走openAt/ensureReconnected真实实现）：
+	openFileFn  func(path string, offset int64) (io.ReadCloser, error)
+	reconnectFn func() error
+}
+
+/*
+ensureReconnected SSH会话级重拨：retryReader的文件级Open失败（典型为整条TCP/SSH已死）时调用。
+重建ssh+sftp客户端并重启keepalive；旧连接的keepalive goroutine会在下一次探测失败后自行退出。
+
+并发安全：多worker共享连接时，重建在reconnMu下串行；拿到锁后先用一次轻量探活判断是否已被
+其他goroutine重建（避免重复dial）。sftpClient与sshClient必须成对使用，任何一侧缺失都触发完整重建。
+
+失败语义：重拨失败返回错误，由retryReader的退避/放弃逻辑接管（不在这里死循环）。
+*/
+func (cliConf *SftpClient) ensureReconnected() error {
+	cliConf.reconnMu.Lock()
+	defer cliConf.reconnMu.Unlock()
+
+	if cliConf.sshClient != nil && cliConf.sftpClient != nil {
+		if _, _, err := cliConf.sshClient.SendRequest("keepalive@openssh.com", true, nil); err == nil {
+			return nil // 已被其他worker重建，直接复用
+		}
+	}
+
+	log.Infof("sftp session dead; re-dialling %s ...", cliConf.Host.Addr())
+	if err := cliConf.connect(); err != nil { // connect()会重建sshClient/sftpClient并重启keepalive
+		return fmt.Errorf("session reconnect failed: %w", err)
+	}
+	log.Infof("sftp session restored")
+	return nil
 }
 
 /*
@@ -282,14 +315,34 @@ reader 提供sftp服务器上特定文件的reader（带网络波动自愈能力
 @offset: 文件的特定位置开始读取
 */
 func (cliConf *SftpClient) reader(path string, offset int64) (io.ReadCloser, error) {
-	r, err := cliConf.openAt(path, offset)
+	open := cliConf.openFileFn
+	if open == nil {
+		open = cliConf.openAt
+	}
+	r, err := open(path, offset)
 	if err != nil {
 		return r, err
 	}
 	base := offset
 	return &retryReader{
-		cur:     r,
-		open:    func(consumed int64) (io.ReadCloser, error) { return cliConf.openAt(path, base+consumed) },
+		cur: r,
+		open: func(consumed int64) (io.ReadCloser, error) {
+			r2, err2 := open(path, base+consumed)
+			if err2 != nil {
+				// 文件级Open失败通常意味着整条SSH已死：先做会话级重拨再重试一次；
+				// 仍失败则把错误交回retryReader的退避/放弃逻辑。
+				redial := cliConf.reconnectFn
+				if redial == nil {
+					redial = cliConf.ensureReconnected
+				}
+				if rerr := redial(); rerr != nil {
+					log.Warnf("session reconnect attempt failed (%v)", rerr)
+				} else {
+					r2, err2 = open(path, base+consumed)
+				}
+			}
+			return r2, err2
+		},
 		backoff: defaultRetryBackoff,
 	}, nil
 }

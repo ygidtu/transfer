@@ -9,9 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Planned
 
-- Chunk-level parallel resume with per-chunk digests (layers onto the state ledger schema)
+- Chunk-level parallel resume with per-chunk digests (layers onto the state ledger schema) —
+  **only after measuring a production link**: benchmarking proved capped-bandwidth paths gain
+  nothing from added concurrency, while RTT-bound links would gain up to N streams
 - S3 multipart upload for large objects
 - Per-request deadlines for sftp reads (silent half-open connection hardening)
+
+## [0.2.4] - 2026-12-15
+
+### Added
+
+- **sftp session-level self-heal**: when the whole SSH transport dies mid-download (the dominant
+  failure mode on flaky links — file-level reopen alone cannot recover it), `retryReader` now
+  triggers a full session re-dial (`ensureReconnected`, serialized across workers with an
+  in-lock liveness probe to avoid duplicate dials) and resumes transparently from the consumed
+  offset. Bounded give-up preserves failure accounting for the ledger's next-run resume.
+
+### Verified (stability evidence, test env 10.126.126.5)
+
+- Self-heal logic covered by fault-injection unit tests: mid-stream transport death heals with
+  exact-offset resumption; persistent outage surfaces an error within bounded retries instead of
+  looping forever. A live wire-pull drill on the shared test box was not feasible (sshd runs
+  internal-sftp — no killable per-connection process; client-side surgical disconnect would need
+  root firewall access) — recommend a one-time manual cable/Wi-Fi pull drill in production.
+- Stability suite, 8 consecutive sftp pulls of a 10 MiB file: **0 failures**, elapsed
+  min/med/p90/max = 9.6 / 10.0 / 10.2 / 10.2 s (±3%), throughput 1.03–1.10 MB/s. Across the
+  whole day's sessions (~25 pulls incl. degraded-link windows at ~0.5 MB/s) there were **zero**
+  failed transfers — degradation manifests as slowdown, never as failure or corruption.
 
 ## [0.2.3] - 2026-12-15
 
@@ -27,11 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Download throughput on high-latency links**: all file copies now use a shared 512 KiB
-  buffer instead of `io.Copy`'s default 32 KiB (`copyBuffered`). Because pkg/sftp splits
-  oversized read buffers into multiple concurrent READ requests that overlap round trips,
-  this lifts the serial single-stream ceiling (~32 KB/RTT) by up to ~16x on RTT-bound links;
-  local-loopback behavior is expected unchanged. *Real-link multiplier pending benchmarking.*
+- **Buffered copies (512 KiB instead of `io.Copy`'s default 32 KiB, `copyBuffered`)**: fewer
+  syscalls on every copy path and, for pkg/sftp sources, oversized read buffers fan out into
+  concurrent RTT-overlapping READ requests (library default concurrency: 64). Measured effect
+  on the test link was **neutral within noise** — a controlled experiment showed that path is
+  hard-bandwidth-capped (~1 MB/s; three parallel transfers and a raw `ssh cat` control all hit
+  the same wall), where protocol pipelining cannot help. Kept for syscall reduction and for
+  RTT-bound peers where the fan-out does apply; *no claim of throughput gain on capped links.*
 
 ### Fixed / improved efficiency
 
@@ -68,8 +94,16 @@ are fixed in this release (all reproduced end-to-end before/after):
   injection through `retryReader`; absent-target probe-skip assertions (both directions);
   full suite green under `-race`.
 - Three-protocol smoke against the deployed test environment (10.126.126.5): **9/9 PASS** with
-  md5 verification; measured baseline on that link: sftp ≈ 1.1 MB/s, ftp ≈ 0.7–1.3 MB/s,
-  http ≈ 0.7 MB/s (single stream — the range-parallel engine in [Unreleased] targets exactly this).
+  md5 verification; measured baseline on that link: sftp ≈ 0.6–1.3 MB/s, ftp ≈ 0.7–1.3 MB/s,
+  http ≈ 0.7 MB/s (single stream).
+- Controlled A/B benchmarking on the same link (interleaved old-vs-new binaries, n=7 for large
+  files): buffered copies neutral within noise; **absent-target probe skip measured ~2.8x faster
+  first pull of a <10 MiB file** (≈26 s → ≈9 s) because it removes the hidden full source read —
+  on a bandwidth-capped link, removed bytes translate linearly into wall time. A three-way
+  parallel-transfer probe plus raw `ssh cat` control established the path's hard ceiling at
+  ~1 MB/s: per-file range-parallel engines ([Unreleased]) will NOT help on capped paths and
+  should only be scheduled after measuring the production (genbox) link, where the bottleneck
+  may instead be RTT/request-bound.
 
 ## [0.2.2] - 2026-12-15
 
