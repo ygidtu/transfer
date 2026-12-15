@@ -36,18 +36,40 @@ func NewHTTPClient(host, proxy *Proxy) (*HttpClient, error) {
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		}
 	}
+
 	var err error
-	local := NewLocal()
-	client.root, err = local.newFile(host.Path)
-	if err != nil {
-		return client, err
+	if client.server {
+		// 服务端模式：root即本机被服务的目录
+		local := NewLocal()
+		client.root, err = local.newFile(host.Path)
+		if err != nil {
+			return client, err
+		}
+	} else {
+		// 客户端模式：root固定为"/"。旧实现把"整条URI路径"当root再对文件路径做TrimLeft(cutset)，
+		// 字符重叠时Path会被剪成空串（smoke实测）；统一BaseURL语义后所有拼接不再依赖root内容。
+		client.root = &File{Path: "/", IsFile: false}
 	}
 	return client, nil
 }
 
-// URL 返回http监听的url地址
+// URL 返回对端基地址 scheme://host[:port]（不含路径与凭证：认证走applyAuth头，避免userinfo泄漏进日志/拼接）
 func (hc *HttpClient) URL() string {
-	return strings.TrimRight(hc.host.URL.String(), "/")
+	u := hc.host.URL
+	if u == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s://%s", strings.ToLower(u.Scheme), u.Host)
+}
+
+/*
+applyAuth 用端点凭证设置Basic认证，使config/环境变量注入的用户名密码对http端点同样生效
+（URI内嵌user:pass的场景net/http会自动处理，此处值相同、手动header优先，无冲突）。
+*/
+func (hc *HttpClient) applyAuth(req *http.Request) {
+	if hc.host != nil && hc.host.Username != "" {
+		req.SetBasicAuth(hc.host.Username, hc.host.Password)
+	}
 }
 
 /*
@@ -59,6 +81,7 @@ func (hc *HttpClient) newResp(url string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
+	hc.applyAuth(req)
 
 	if req.Response != nil {
 		if req.Response.StatusCode == http.StatusNotFound {
@@ -312,21 +335,78 @@ func (hc *HttpClient) listFiles(file *File) (FileList, error) {
 
 	var files FileList
 	u, err := hc.newResp(fmt.Sprintf("%s/list", hc.URL()))
-
 	if err != nil {
 		return files, err
 	}
-	content, err := io.ReadAll(u)
+	content, readErr := io.ReadAll(u)
+	u.Close() // 修复既有连接泄漏：/list响应体必须关闭
+
+	if readErr == nil && json.Unmarshal(content, &files) == nil {
+		for _, f := range files.Files {
+			f.client = hc
+		}
+		return files, nil
+	}
+
+	// 回退：对端不是配套transfer server（无/list JSON协议，返回404/HTML）时，
+	// 按"第三方静态HTTP服务+单文件URI"处理——HEAD探测大小后仅返回该文件本身。
+	if file == nil {
+		return files, fmt.Errorf("peer does not implement /list and no single file given")
+	}
+	size, probeErr := hc.probeSize(file.Path)
+	if probeErr != nil {
+		return files, probeErr
+	}
+	file.Size, file.client = size, hc
+	files.Files = []*File{file}
+	files.Total = size
+	log.Debugf("http source %v: /list unavailable, single-file fallback (size=%d)", file.Path, size)
+	return files, nil
+}
+
+// probeSize 用HEAD探测资源大小（带端点凭证与代理transport），供第三方静态HTTP源回退使用
+func (hc *HttpClient) probeSize(path string) (int64, error) {
+	req, err := http.NewRequest(http.MethodHead, fmt.Sprintf("%s/%s", hc.URL(), strings.TrimLeft(path, hc.root.Path)), nil)
 	if err != nil {
-		return files, err
+		return 0, err
 	}
+	hc.applyAuth(req)
 
-	err = json.Unmarshal(content, &files)
-
-	for _, f := range files.Files {
-		f.client = hc
+	client := &http.Client{}
+	if hc.transport != nil {
+		client.Transport = hc.transport
 	}
-	return files, err
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+
+	if resp.StatusCode >= 400 {
+		return 0, fmt.Errorf("http probe %s: %s", req.URL, resp.Status)
+	}
+	if resp.ContentLength > 0 {
+		return resp.ContentLength, nil
+	}
+	// 少数服务端HEAD不回Content-Length：退化为Range单字节读换取总长信息
+	rng := &http.Client{Transport: hc.transport}
+	greq, _ := http.NewRequest(http.MethodGet, req.URL.String(), nil)
+	hc.applyAuth(greq)
+	gresp, gerr := rng.Do(greq)
+	if gerr != nil {
+		return 0, gerr
+	}
+	defer gresp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(gresp.Body, 1))
+	if cr := gresp.Header.Get("Content-Range"); cr != "" { // bytes 0-0/12345
+		if idx := strings.LastIndex(cr, "/"); idx >= 0 {
+			if total, perr := strconv.ParseInt(cr[idx+1:], 10, 64); perr == nil {
+				return total, nil
+			}
+		}
+	}
+	return gresp.ContentLength, nil
 }
 
 /*
@@ -356,11 +436,8 @@ func (hc *HttpClient) newFile(path string) (*File, error) {
 		hc.root = f
 		return f, err
 	}
-	stat, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-
+	// 客户端模式不得依赖本机存在同名路径（评审H8：旧实现os.Stat远端路径导致第三方HTTP源必然失败）。
+	// 大小向服务端探测；IsFile按"文件"假设——目录列举语义本来就只有配套transfer server才有。
 	fSize := int64(0)
 	u, err := hc.newResp(fmt.Sprintf("%s/list?path=%s", hc.URL(), strings.TrimLeft(path, hc.root.Path)))
 	if err == nil {
@@ -375,7 +452,7 @@ func (hc *HttpClient) newFile(path string) (*File, error) {
 
 	return &File{
 		Path: strings.TrimLeft(path, hc.root.Path), Size: fSize,
-		IsFile: !stat.IsDir(), client: hc,
+		IsFile: true, client: hc, // 第三方HTTP服务端无目录语义，一律按文件处理
 	}, nil
 }
 
@@ -448,6 +525,7 @@ func (hc *HttpClient) reader(path string, offset int64) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
+	hc.applyAuth(req)
 
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	resp, err := client.Do(req)
@@ -474,6 +552,7 @@ func (hc *HttpClient) writeAt(reader io.Reader, path string, trunc bool) error {
 	if err != nil {
 		return err
 	}
+	hc.applyAuth(req)
 
 	client := &http.Client{}
 	if hc.transport != nil {

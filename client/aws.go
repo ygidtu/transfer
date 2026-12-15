@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // AwsS3Client 连接的配置
@@ -34,6 +35,14 @@ func NewS3Client(host, proxy *Proxy, bucket string) (*AwsS3Client, error) {
 	return &AwsS3Client{
 		Host: host, Proxy: proxy, Bucket: bucket,
 	}, nil
+}
+
+// lastModifiedUnix nil安全的修改时间提取，兼容不返回LastModified的S3实现
+func lastModifiedUnix(t *time.Time) int64 {
+	if t == nil {
+		return 0
+	}
+	return t.Unix()
 }
 
 // clientType 表明本client的类型
@@ -125,7 +134,7 @@ func (asc *AwsS3Client) listFiles(src *File) (FileList, error) {
 
 	for _, object := range output.Contents {
 		files.Files = append(files.Files, &File{
-			Path: *object.Key, Size: *object.Size,
+			Path: *object.Key, Size: *object.Size, ModUnix: lastModifiedUnix(object.LastModified),
 			IsFile: true, client: asc,
 		})
 		files.Total += *object.Size
@@ -163,7 +172,7 @@ func (asc *AwsS3Client) newFile(path string) (*File, error) {
 
 		for _, object := range output.Contents {
 			if path == *object.Key {
-				return &File{Path: path, Size: *object.Size, client: asc, IsFile: true}, nil
+				return &File{Path: path, Size: *object.Size, ModUnix: lastModifiedUnix(object.LastModified), client: asc, IsFile: true}, nil
 			}
 		}
 	}
@@ -190,42 +199,47 @@ func (asc *AwsS3Client) mkParent(path string) error {
 func (asc *AwsS3Client) getMd5(file *File) error {
 	log.Debugf("get md5 of %s", file.Path)
 	stat, err := asc.stat(file.Path)
-	if !os.IsNotExist(err) {
-		var data []byte
+	if os.IsNotExist(err) || stat == nil {
+		return err
+	}
+
+	var data []byte
+	if stat.Size() < fileSizeLimit {
 		r, err := asc.reader(file.Path, 0)
 		if err != nil {
 			return err
 		}
-		if stat.Size() < fileSizeLimit {
-			data, err = io.ReadAll(r)
-			if err := r.Close(); err != nil {
-				return err
-			}
-		} else {
-			data = make([]byte, capacity)
-			_, err = r.Read(data[:capacity/2])
-			if err != nil {
-				return err
-			}
-			if err := r.Close(); err != nil {
-				return err
-			}
-			r, err = asc.reader(file.Path, stat.Size()-capacity/2)
-			if err != nil {
-				return err
-			}
-			if err := r.Close(); err != nil {
-				return err
-			}
-		}
+		defer r.Close()
+		data, err = io.ReadAll(r)
 		if err != nil {
 			return err
 		}
+	} else {
+		// ReadFull确保头尾各读满capacity/2字节；尾部chunk此前缺失读取导致大文件校验恒不相等(H1)
+		data = make([]byte, capacity)
 
-		file.Md5 = fmt.Sprintf("%x", md5.Sum(data))
+		head, err := asc.reader(file.Path, 0)
+		if err != nil {
+			return err
+		}
+		_, headErr := io.ReadFull(head, data[:capacity/2])
+		head.Close()
+		if headErr != nil {
+			return headErr
+		}
+
+		tail, err := asc.reader(file.Path, stat.Size()-capacity/2)
+		if err != nil {
+			return err
+		}
+		defer tail.Close()
+		if _, err := io.ReadFull(tail, data[capacity/2:]); err != nil {
+			return err
+		}
 	}
 
-	return err
+	file.Md5 = fmt.Sprintf("%x", md5.Sum(data))
+	return nil
 }
 
 // reader 创建远程文件的ReadCloser

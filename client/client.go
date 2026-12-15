@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -47,6 +48,59 @@ type Client interface {
 }
 
 /*
+localFileURIIfNeeded 为裸本地路径生成正确的file:// URI；含"://"的远程URI原样返回。
+
+旧实现直接 fmt.Sprintf("file://%s", abs)：Windows下abs形如 C:\Users\...，
+反斜杠+单字母盘符会让url.Parse报 invalid port 而FATAL（Windows实机冒烟测试复现）。
+POSIX输出与旧版逐字节一致（三斜杠形态），零回归。
+*/
+func localFileURIIfNeeded(p string) string {
+	if strings.Contains(p, "://") {
+		return p
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return p // 让后续CreateProxy给出带指引的报错，而不是静默吞掉
+	}
+
+	s := filepath.ToSlash(abs)
+	if isWindowsDrive(s) {
+		return "file:///" + s // file:///C:/a/b：空host+路径形态，url.Parse合法
+	}
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	return "file://" + s
+}
+
+// isWindowsDrive 判断ToSlash后的绝对路径是否形如 C:/...（盘符形式）
+func isWindowsDrive(slashPath string) bool {
+	return len(slashPath) >= 3 && isASCIILetter(slashPath[0]) && slashPath[1] == ':' && slashPath[2] == '/'
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/*
+windowsDriveToNative 把 file URI解析出的 "/C:/a/b" 还原为 "C:\a\b"（纯函数，跨平台可测）。
+normalizeWindowsDrivePath 仅在实际运行于Windows时应用它；其余平台原样返回。
+*/
+func windowsDriveToNative(path string) string {
+	if len(path) < 4 || path[0] != '/' || !isASCIILetter(path[1]) || path[2] != ':' {
+		return path
+	}
+	return filepath.FromSlash(path[1:]) // "/C:/a/b" -> "C:\a\b"
+}
+
+func normalizeWindowsDrivePath(path string) string {
+	if runtime.GOOS != "windows" {
+		return path
+	}
+	return windowsDriveToNative(path)
+}
+
+/*
 clientFromProxy 根据host和proxy信息新建对应的客户端
 @host: 客户端的地址
 @proxy: 客户端的代理
@@ -57,8 +111,10 @@ func clientFromProxy(host, proxy *Proxy, bucket string) (Client, error) {
 	var err error
 	if host.Scheme == "file" {
 		return NewLocal(), nil
-	} else if host.Scheme == "ssh" {
-		client = NewSftp(host, proxy, opt.IdRsa, opt.Scp, opt.Concurrent)
+	} else if host.Scheme == "ssh" || host.Scheme == "sftp" {
+		// sftp:// 是文档与用户习惯写法，与 ssh:// 等价接入同一实现；
+		// 私钥优先级：config的IdentityFile > --rsa/默认链路
+		client = NewSftp(host, proxy, firstNonEmpty(host.IdentityFile, opt.IdRsa), opt.Scp, opt.Concurrent)
 	} else if host.Scheme == "ftp" {
 		client = NewFtp(host)
 	} else if strings.Contains(host.Scheme, "http") {
@@ -86,26 +142,30 @@ func InitClient(option *base.Options) (*Transfer, error) {
 	opt = option
 	var err error
 
+	hostEntries, cfgErr := loadHostConfig(opt.Config)
+	if cfgErr != nil {
+		return nil, cfgErr // 显式指定的config有问题时立即报错，而不是静默忽略凭证
+	}
+	// resolveEndpoint 对每个端点执行统一的补全链：URI > config文件 > 全局环境变量
+	resolveEndpoint := func(p *Proxy) {
+		applyHostDefaults(p, hostEntries)
+		applyEnvDefaults(p)
+	}
+
 	var proxy *Proxy
 	if opt.Proxy != "" {
 		proxy, err = CreateProxy(opt.Proxy)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode proxy: %v", err)
 		}
+		resolveEndpoint(proxy)
 	}
 
-	if !strings.Contains(opt.Source, "://") {
-		abs, err := filepath.Abs(opt.Source)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get absolute path for: %s", opt.Source)
-		}
-		opt.Source = fmt.Sprintf("file://%s", abs)
-	}
-
-	sourceP, err := CreateProxy(opt.Source)
+	sourceP, err := CreateProxy(localFileURIIfNeeded(opt.Source))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode source path: %v", err)
 	}
+	resolveEndpoint(sourceP)
 
 	sourceClient, err := clientFromProxy(sourceP, proxy, opt.Bucket)
 	if err != nil {
@@ -125,6 +185,7 @@ func InitClient(option *base.Options) (*Transfer, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode server host url: %v", err)
 		}
+		resolveEndpoint(server)
 		serverClient, err := clientFromProxy(server, proxy, "")
 		source, err = NewFile(sourceP.Path, serverClient)
 
@@ -134,17 +195,12 @@ func InitClient(option *base.Options) (*Transfer, error) {
 			opt.Target = opt.Source
 		}
 
-		if !strings.Contains(opt.Target, "://") {
-			abs, err := filepath.Abs(opt.Target)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get absolute path for: %s", opt.Target)
-			}
-			opt.Target = fmt.Sprintf("file://%s", abs)
-		}
-		targetP, err := CreateProxy(opt.Target)
+		targetP, err := CreateProxy(localFileURIIfNeeded(opt.Target))
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode target path: %v", err)
 		}
+		resolveEndpoint(targetP)
+
 		targetClient, err := clientFromProxy(targetP, proxy, opt.Bucket)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create client for target path: %v", err)
@@ -155,6 +211,12 @@ func InitClient(option *base.Options) (*Transfer, error) {
 			return nil, fmt.Errorf("failed to get target file/directory: %v", err)
 		}
 
-		return &Transfer{concurrent: option.Concurrent, source: source, target: target}, nil
+		// 续传状态账本：下载放目标目录、上传放回输入目录；无适用位置时降级为旧行为
+		state, stateErr := NewStateStore(source, target)
+		if stateErr != nil {
+			log.Warnf("state ledger disabled: %v", stateErr)
+		}
+
+		return &Transfer{concurrent: option.Concurrent, source: source, target: target, state: state}, nil
 	}
 }

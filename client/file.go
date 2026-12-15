@@ -10,13 +10,19 @@ import (
 
 // File is used to kept file path and size
 type File struct {
-	Path   string // 文件路径
-	Size   int64  // 文件大小
-	IsFile bool   // 是否为文件
-	IsLink bool   // 是否为软连接
-	ID     string // 文件传输id
-	Md5    string // 文件的md5，文件过大时为头尾md5
-	client Client // 文件的来源客户端
+	Path    string // 文件路径
+	Size    int64  // 文件大小
+	IsFile  bool   // 是否为文件
+	IsLink  bool   // 是否为软连接
+	ID      string // 文件传输id
+	Md5     string // 文件的md5，文件过大时为头尾md5
+	ModUnix int64  `json:",omitempty"` // 源文件修改时间(unix秒)，0表示未知；用于续传状态账本的源签名比对
+	client  Client // 文件的来源客户端
+}
+
+// Name 返回文件的基础名称（不含目录部分）
+func (file *File) Name() string {
+	return filepath.Base(file.Path)
 }
 
 // FileList connect list of files
@@ -40,9 +46,15 @@ func (file *File) ShortID() string {
 func (file *File) GetTarget(source, target *File) *File {
 	sourcePath := source.Path
 	if source.IsFile {
-		sourcePath = filepath.Dir(source.Path)
+		sourcePath = filepath.Dir(source.Path) // 单文件源时其Dir可能为"."（远端相对路径场景）
 	}
-	path := strings.Replace(file.Path, sourcePath, "", 1)
+
+	// 旧实现用 strings.Replace(file.Path, sourcePath, "", 1)：当sourcePath为"."时会命中文件名中的
+	// 第一个点（rand_8.bin → rand_8bin），必须改用前缀语义。源前缀不匹配时保持原路径（同旧行为）。
+	path := file.Path
+	if strings.HasPrefix(file.Path, sourcePath) && sourcePath != "" {
+		path = strings.TrimPrefix(file.Path, sourcePath)
+	}
 	path = strings.TrimLeft(path, "/")
 
 	dst := &File{Path: filepath.Join(target.Path, path), IsFile: source.IsFile, client: target.client}

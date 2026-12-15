@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"github.com/DavidGamba/go-getoptions"
 	"os"
-	"path/filepath"
 )
 
 // Options command line parameters
@@ -14,6 +13,7 @@ type Options struct {
 	Server     string
 	Proxy      string
 	Bucket     string
+	Config     string // --config/-c: ssh/config风格的凭证配置文件路径（可选）
 	Scp        bool
 	IdRsa      string
 	Concurrent int
@@ -30,11 +30,6 @@ func InitOptions() *Options {
 	opt := &Options{opt: getoptions.New()}
 
 	setLogger(false)
-
-	dirname, err := os.UserHomeDir()
-	if err != nil {
-		SugaredLog.Fatal(err)
-	}
 
 	opt.opt.BoolVar(&opt.Help, "help", false, opt.opt.Alias("h"),
 		opt.opt.Description("show help information"))
@@ -58,8 +53,10 @@ func InitOptions() *Options {
 		opt.opt.Description("the proxy to use [http, socks5 or ssh://user:passwd@host:port]; \nthe http support http/socks5 proxy\nthe ssh support socks5 and ssh proxy\nthe aws s3 support http proxy"))
 	opt.opt.StringVar(&opt.Bucket, "bucket", "", opt.opt.Alias("b"),
 		opt.opt.Description("the bucket name of aws s3, use first bucket as default in buckets lis"))
-	opt.opt.StringVar(&opt.IdRsa, "rsa", filepath.Join(dirname, ".ssh/id_rsa"), opt.opt.Alias("r"),
-		opt.opt.Description("path to id_rsa file"))
+	opt.opt.StringVar(&opt.Config, "config", "", opt.opt.Alias("c"),
+		opt.opt.Description("path to an ssh/config-style credentials file (username/password/port/identity per host); \nsearched also via TRANSFER_CONFIG env and ./transfer.conf when omitted"))
+	opt.opt.StringVar(&opt.IdRsa, "rsa", "", opt.opt.Alias("r"),
+		opt.opt.Description("path to private key file (default ~/.ssh/id_rsa; a config IdentityFile takes precedence when this flag is not set)"))
 	opt.opt.IntVar(&opt.Concurrent, "n-jobs", 1, opt.opt.Alias("n"),
 		opt.opt.Description("number of threads to use"))
 
@@ -83,7 +80,7 @@ func InitOptions() *Options {
 	}
 
 	if opt.opt.Called("help") || len(os.Args) < 2 {
-		fmt.Fprintf(os.Stderr, opt.opt.Help())
+		fmt.Fprint(os.Stderr, opt.opt.Help())
 		os.Exit(1)
 	}
 

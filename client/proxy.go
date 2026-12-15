@@ -11,6 +11,9 @@ import (
 Proxy 用于处理所有自定义链接和代理链接，基本参考golang的net/url中的URL结构
 支持的链接格式为
 schema://[user:password]/host:port/path
+
+凭证也可来自config文件或环境变量（见hostconf.go），此时URI无需内嵌敏感信息：
+密码里的 @ : / # 等特殊字符不再需要percent-编码塞进命令行。
 */
 type Proxy struct {
 	Host     string
@@ -20,6 +23,9 @@ type Proxy struct {
 	Scheme   string
 	URL      *url.URL // 地址对应的url.URL对象
 	Path     string
+
+	// IdentityFile sftp私钥路径，由config的IdentityFile补全（空则走--rsa/默认链路）
+	IdentityFile string
 }
 
 /*
@@ -28,9 +34,12 @@ CreateProxy creates a new Proxy by string
 */
 func CreateProxy(proxy string) (*Proxy, error) {
 	u, err := url.Parse(proxy)
-
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf(
+			"invalid URI %q: %w; if the password contains special characters (@ : / # ? etc), "+
+				"either percent-encode them (e.g. @ -> %%40) or keep credentials out of the command line "+
+				"via a config file (--config/-c, TRANSFER_CONFIG, ssh/config style) or %s/%s env vars",
+			proxy, err, EnvUsername, EnvPassword)
 	}
 
 	password, _ := u.User.Password()
@@ -41,7 +50,7 @@ func CreateProxy(proxy string) (*Proxy, error) {
 		Password: password,
 		Scheme:   strings.ToLower(u.Scheme),
 		URL:      u,
-		Path:     u.Path,
+		Path:     normalizeWindowsDrivePath(u.Path), // Windows盘符file URI还原，POSIX无操作
 	}
 
 	if p.Path == "" {

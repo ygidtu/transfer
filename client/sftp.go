@@ -2,6 +2,7 @@ package client
 
 import (
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -20,9 +22,41 @@ type SftpClient struct {
 	Proxy      *Proxy       // ssh支持的socks或者ssh代理
 	sshClient  *ssh.Client  //ssh client
 	sftpClient *sftp.Client //sftp client
+	reconnMu   sync.Mutex   // 会话重建串行化（并发worker共享连接时的断线自愈）
 	SCP        bool         // 是否通过scp模式传输文件，scp模式不可单文件续传
 	rsa        string       // rsa秘钥文件
 	Concurrent int          // 传输的线程数
+
+	// 可注入缝（测试用；生产路径为nil时走openAt/ensureReconnected真实实现）：
+	openFileFn  func(path string, offset int64) (io.ReadCloser, error)
+	reconnectFn func() error
+}
+
+/*
+ensureReconnected SSH会话级重拨：retryReader的文件级Open失败（典型为整条TCP/SSH已死）时调用。
+重建ssh+sftp客户端并重启keepalive；旧连接的keepalive goroutine会在下一次探测失败后自行退出。
+
+并发安全：多worker共享连接时，重建在reconnMu下串行；拿到锁后先用一次轻量探活判断是否已被
+其他goroutine重建（避免重复dial）。sftpClient与sshClient必须成对使用，任何一侧缺失都触发完整重建。
+
+失败语义：重拨失败返回错误，由retryReader的退避/放弃逻辑接管（不在这里死循环）。
+*/
+func (cliConf *SftpClient) ensureReconnected() error {
+	cliConf.reconnMu.Lock()
+	defer cliConf.reconnMu.Unlock()
+
+	if cliConf.sshClient != nil && cliConf.sftpClient != nil {
+		if _, _, err := cliConf.sshClient.SendRequest("keepalive@openssh.com", true, nil); err == nil {
+			return nil // 已被其他worker重建，直接复用
+		}
+	}
+
+	log.Infof("sftp session dead; re-dialling %s ...", cliConf.Host.Addr())
+	if err := cliConf.connect(); err != nil { // connect()会重建sshClient/sftpClient并重启keepalive
+		return fmt.Errorf("session reconnect failed: %w", err)
+	}
+	log.Infof("sftp session restored")
+	return nil
 }
 
 /*
@@ -93,6 +127,31 @@ func sshConfig(username, password, rsa string) (*ssh.ClientConfig, error) {
 		Timeout:         60 * time.Second,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 	}, nil
+}
+
+/*
+startKeepAlive x/crypto的ssh包没有内置keepalive（ClientConfig也不提供该选项），
+用OpenSSH风格探测请求维持链路活跃，防NAT/防火墙在慢速大文件传输的空闲窗口断连。
+连接关闭后下一次SendRequest报错、goroutine自然退出；读侧错误由retryReader负责恢复。
+
+已知限制：对"静默半开"(服务端消失无RST)的探测失败不会主动拆链，仍依赖OS层TCP超时兜底；
+彻底解决需要支持per-request context的sftp实现（技术路线中的后续项）。
+*/
+func (cliConf *SftpClient) startKeepAlive() {
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			c := cliConf.sshClient // 单次快照，避免与close竞态读取多字段
+			if c == nil {
+				return
+			}
+			if _, _, err := c.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+				log.Debugf("ssh keepalive stopped: %v", err)
+				return
+			}
+		}
+	}()
 }
 
 // sshClient generate ssh client by id_rsa or password
@@ -196,6 +255,7 @@ func (cliConf *SftpClient) connect() error {
 	}
 
 	cliConf.sftpClient = client
+	cliConf.startKeepAlive() // 三条拨号路径共用：连接建立完成后统一启动保活探测
 
 	return err
 }
@@ -224,8 +284,12 @@ func (cliConf *SftpClient) newFile(path string) (*File, error) {
 		}
 	}
 
-	stat, _ := cliConf.sftpClient.Lstat(path)
-	return &File{Path: path, Size: stat.Size(), IsFile: !stat.IsDir(), client: cliConf}, nil
+	// 目标文件可能不存在（首次推送的场景），Lstat 失败时返回零值 File，避免空指针解引用
+	stat, err := cliConf.sftpClient.Lstat(path)
+	if err != nil {
+		return &File{Path: path, Size: 0, IsFile: true, client: cliConf}, nil
+	}
+	return &File{Path: path, Size: stat.Size(), ModUnix: stat.ModTime().Unix(), IsFile: !stat.IsDir(), client: cliConf}, nil
 }
 
 // mkdir as name says
@@ -246,11 +310,45 @@ func (cliConf *SftpClient) mkParent(path string) error {
 }
 
 /*
-reader 提供sftp服务器上特定文件的reader
+reader 提供sftp服务器上特定文件的reader（带网络波动自愈能力，见retryReader）
 @path: 文件路径
 @offset: 文件的特定位置开始读取
 */
 func (cliConf *SftpClient) reader(path string, offset int64) (io.ReadCloser, error) {
+	open := cliConf.openFileFn
+	if open == nil {
+		open = cliConf.openAt
+	}
+	r, err := open(path, offset)
+	if err != nil {
+		return r, err
+	}
+	base := offset
+	return &retryReader{
+		cur: r,
+		open: func(consumed int64) (io.ReadCloser, error) {
+			r2, err2 := open(path, base+consumed)
+			if err2 != nil {
+				// 文件级Open失败通常意味着整条SSH已死：先做会话级重拨再重试一次；
+				// 仍失败则把错误交回retryReader的退避/放弃逻辑。
+				redial := cliConf.reconnectFn
+				if redial == nil {
+					redial = cliConf.ensureReconnected
+				}
+				if rerr := redial(); rerr != nil {
+					log.Warnf("session reconnect attempt failed (%v)", rerr)
+				} else {
+					r2, err2 = open(path, base+consumed)
+				}
+			}
+			return r2, err2
+		},
+		backoff: defaultRetryBackoff,
+	}, nil
+}
+
+// openAt 打开远端文件并定位到offset（原reader逻辑，供retryReader重连复用）
+func (cliConf *SftpClient) openAt(path string, offset int64) (io.ReadCloser, error) {
 	r, err := cliConf.sftpClient.Open(path)
 	if err != nil {
 		return r, err
@@ -258,6 +356,83 @@ func (cliConf *SftpClient) reader(path string, offset int64) (io.ReadCloser, err
 	_, err = r.Seek(offset, 0)
 	return r, err
 }
+
+/*
+retryReader 为远端读流提供"断线自动重连+断点续传"：网络波动导致读错误时，
+重新打开文件并Seek回已消费偏移继续读取——对上层(io.Copy/progressbar)完全透明，
+进度不回退、无需人工干预。连续失败超过上限才向上抛错（该文件计为失败，账本保留）。
+
+仅在串行读场景安全使用（io.Copy单协程语义），当前所有调用点满足。
+*/
+type retryReader struct {
+	cur        io.ReadCloser
+	open       func(consumed int64) (io.ReadCloser, error) // 以"已消费字节数"重开定位到断点的reader
+	consumed   int64
+	done       bool // EOF后进入终态，重复Read不再触碰已关闭的底层reader
+	failStreak int
+	backoff    time.Duration // 首次重试等待时长，指数退避封顶sftpRetryBackoffCap
+}
+
+const (
+	defaultRetryBackoff     = 1 * time.Second
+	sftpRetryBackoffCap     = 30 * time.Second
+	maxConsecutiveReadFails = 20 // ~数分钟级窗口后放弃，交由账本下轮续传
+)
+
+func (rr *retryReader) Read(p []byte) (int, error) {
+	if rr.done {
+		return 0, io.EOF
+	}
+	for {
+		n, err := rr.cur.Read(p)
+		if n > 0 {
+			rr.consumed += int64(n)
+			if err == nil {
+				rr.failStreak = 0
+				return n, nil
+			}
+			// 先交付已读到的数据；错误留到下一次Read触发重连（不丢字节）
+			return n, nil
+		}
+
+		if errors.Is(err, io.EOF) {
+			_ = rr.cur.Close()
+			rr.done = true
+			return 0, io.EOF // EOF是正常终点，永不重试
+		}
+
+		// 读失败或空读：退避后重连续传
+		rr.failStreak++
+		if err == nil {
+			err = fmt.Errorf("empty read with no progress") // 防御io.Reader的(n=0,nil)罕见实现，避免死循环
+		}
+		if rr.failStreak > maxConsecutiveReadFails {
+			_ = rr.cur.Close()
+			return 0, fmt.Errorf("sftp read gave up after %d consecutive failures at offset %d: %w",
+				maxConsecutiveReadFails, rr.consumed, err)
+		}
+
+		wait := rr.backoff << min(rr.failStreak-1, 5) // 指数退避封顶30s
+		if wait > sftpRetryBackoffCap {
+			wait = sftpRetryBackoffCap
+		}
+		log.Warnf("remote read interrupted at offset %d (%v); reconnecting in %s (attempt %d/%d)",
+			rr.consumed, err, wait, rr.failStreak, maxConsecutiveReadFails)
+		time.Sleep(wait)
+
+		_ = rr.cur.Close()
+		next, oerr := rr.open(rr.consumed)
+		if oerr != nil {
+			log.Warnf("reconnect failed (%v), will keep retrying", oerr)
+			continue // 重连失败也计入failStreak，走上面的退避与放弃逻辑
+		}
+		rr.cur = next
+		// failStreak保持单调递增：只有真正成功交付数据的Read才清零（见上方n>0分支）。
+		// 若在此处回退，持续故障场景将永远触顶不了maxConsecutiveReadFails而无限循环。
+	}
+}
+
+func (rr *retryReader) Close() error { return rr.cur.Close() }
 
 /*
 writeAt 向服务器上某个文件的特定位置写入数据
@@ -276,8 +451,8 @@ func (cliConf *SftpClient) writeAt(reader io.Reader, path string, trunc bool) er
 	}
 	defer f.Close()
 
-	_, err = io.Copy(f, reader)
-	return err
+	// 与本地目标同策略：统一大缓冲复制（读侧远端时可流水线化，写侧减少往返）
+	return copyBuffered(f, reader)
 }
 
 /*
@@ -293,82 +468,97 @@ getMd5 获取服务器上小文件的完整md5和大文件的头尾md5
 @file: 服务器上文件对象
 */
 func (cliConf *SftpClient) getMd5(file *File) error {
-	if ok := cliConf.exists(file.Path); ok {
-
-		var data []byte
-		if stat, err := cliConf.stat(file.Path); !os.IsNotExist(err) {
-			if stat.Size() < fileSizeLimit {
-				reader, err := cliConf.reader(file.Path, 0)
-				if err != nil {
-					return err
-				}
-				data, err = io.ReadAll(reader)
-				if err := reader.Close(); err != nil {
-					return err
-				}
-			} else {
-				data = make([]byte, capacity)
-
-				reader, err := cliConf.reader(file.Path, 0)
-				if err != nil {
-					return err
-				}
-				_, err = reader.Read(data[:capacity/2])
-				if err != nil {
-					return err
-				}
-				if err := reader.Close(); err != nil {
-					return err
-				}
-
-				reader, err = cliConf.reader(file.Path, stat.Size()-capacity/2)
-				if err != nil {
-					return err
-				}
-				_, err = reader.Read(data[capacity/2:])
-				if err != nil {
-					return err
-				}
-				if err := reader.Close(); err != nil {
-					return err
-				}
-			}
-		}
-		file.Md5 = fmt.Sprintf("%x", md5.Sum(data))
+	if ok := cliConf.exists(file.Path); !ok {
+		return nil
 	}
+
+	stat, err := cliConf.stat(file.Path)
+	if err != nil {
+		return err
+	}
+
+	var data []byte
+	if stat.Size() < fileSizeLimit {
+		reader, err := cliConf.reader(file.Path, 0)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		data, err = io.ReadAll(reader)
+		if err != nil {
+			return err
+		}
+	} else {
+		// ReadFull确保头尾各读满capacity/2字节，避免网络短读导致校验随机失配
+		data = make([]byte, capacity)
+
+		head, err := cliConf.reader(file.Path, 0)
+		if err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(head, data[:capacity/2]); err != nil {
+			head.Close()
+			return err
+		}
+		head.Close()
+
+		tail, err := cliConf.reader(file.Path, stat.Size()-capacity/2)
+		if err != nil {
+			return err
+		}
+		defer tail.Close()
+		if _, err := io.ReadFull(tail, data[capacity/2:]); err != nil {
+			return err
+		}
+	}
+
+	file.Md5 = fmt.Sprintf("%x", md5.Sum(data))
 	return nil
 }
 
 func (cliConf *SftpClient) listFiles(file *File) (FileList, error) {
 	files := FileList{Files: []*File{}}
-	// walk a directory
-	if stat, err := cliConf.sftpClient.Stat(file.Path); os.IsNotExist(err) {
-		return files, fmt.Errorf("%s not exists: %v", file.Path, err)
-	} else if stat.IsDir() {
+
+	// 修复panic：旧写法只拦截IsNotExist，其余任何错误（权限/连接中断/超时）下stat为nil
+	// 却继续调用 stat.IsDir() ——列目录途中网络抖动即崩溃。现在一律转为带上下文的错误返回。
+	stat, err := cliConf.sftpClient.Stat(file.Path)
+	if stat == nil && err == nil {
+		err = os.ErrNotExist // Stat实现差异下的防御：无信息等同不可访问
+	}
+	if err != nil || stat == nil {
+		return files, fmt.Errorf("%s not accessible: %w", file.Path, err)
+	}
+
+	if stat.IsDir() {
 		w := cliConf.sftpClient.Walk(file.Path)
 		for w.Step() {
 			if w.Err() != nil {
-				log.Warn(w.Err())
+				// 修复panic：旧写法warn后继续处理该条目，而失败条目的w.Stat()/w.Path()不可用。
+				log.Warnf("walk entry skipped: %v", w.Err())
+				continue
 			}
 
-			if opt.Skip && w.Path() != "." && w.Path() != "./" {
-				if strings.HasPrefix(filepath.Base(w.Path()), ".") {
-					continue
-				}
+			st := w.Stat()
+			if st == nil { // 防御性兜底：Step无错但Stat缺失的极端实现差异
+				continue
 			}
 
-			if !w.Stat().IsDir() {
+			if opt.Skip && filepath.Base(w.Path()) != "." && strings.HasPrefix(filepath.Base(w.Path()), ".") {
+				continue
+			}
+
+			if !st.IsDir() {
 				files.Files = append(
 					files.Files,
-					&File{Path: w.Path(), Size: w.Stat().Size(), IsFile: true, client: cliConf},
+					&File{Path: w.Path(), Size: st.Size(), ModUnix: st.ModTime().Unix(), IsFile: true, client: cliConf},
 				)
-				files.Total += w.Stat().Size()
+				files.Total += st.Size()
 			}
 		}
 	} else {
 		files.Files = append(
 			files.Files,
-			&File{Path: file.Path, Size: stat.Size(), IsFile: true, client: cliConf},
+			&File{Path: file.Path, Size: stat.Size(), ModUnix: stat.ModTime().Unix(), IsFile: true, client: cliConf},
 		)
 		files.Total += stat.Size()
 	}
