@@ -1,0 +1,11 @@
+# python (test env scripts)
+__pycache__/
+*.pyc
+
+# build artifacts (build.py output, local smoke clients)
+/transfer
+/transfer_*
+*.exe
+
+# editor/OS noise
+.DS_Store

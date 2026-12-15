@@ -518,28 +518,41 @@ func (cliConf *SftpClient) getMd5(file *File) error {
 
 func (cliConf *SftpClient) listFiles(file *File) (FileList, error) {
 	files := FileList{Files: []*File{}}
-	// walk a directory
-	if stat, err := cliConf.sftpClient.Stat(file.Path); os.IsNotExist(err) {
-		return files, fmt.Errorf("%s not exists: %v", file.Path, err)
-	} else if stat.IsDir() {
+
+	// 修复panic：旧写法只拦截IsNotExist，其余任何错误（权限/连接中断/超时）下stat为nil
+	// 却继续调用 stat.IsDir() ——列目录途中网络抖动即崩溃。现在一律转为带上下文的错误返回。
+	stat, err := cliConf.sftpClient.Stat(file.Path)
+	if stat == nil && err == nil {
+		err = os.ErrNotExist // Stat实现差异下的防御：无信息等同不可访问
+	}
+	if err != nil || stat == nil {
+		return files, fmt.Errorf("%s not accessible: %w", file.Path, err)
+	}
+
+	if stat.IsDir() {
 		w := cliConf.sftpClient.Walk(file.Path)
 		for w.Step() {
 			if w.Err() != nil {
-				log.Warn(w.Err())
+				// 修复panic：旧写法warn后继续处理该条目，而失败条目的w.Stat()/w.Path()不可用。
+				log.Warnf("walk entry skipped: %v", w.Err())
+				continue
 			}
 
-			if opt.Skip && w.Path() != "." && w.Path() != "./" {
-				if strings.HasPrefix(filepath.Base(w.Path()), ".") {
-					continue
-				}
+			st := w.Stat()
+			if st == nil { // 防御性兜底：Step无错但Stat缺失的极端实现差异
+				continue
 			}
 
-			if !w.Stat().IsDir() {
+			if opt.Skip && filepath.Base(w.Path()) != "." && strings.HasPrefix(filepath.Base(w.Path()), ".") {
+				continue
+			}
+
+			if !st.IsDir() {
 				files.Files = append(
 					files.Files,
-					&File{Path: w.Path(), Size: w.Stat().Size(), ModUnix: w.Stat().ModTime().Unix(), IsFile: true, client: cliConf},
+					&File{Path: w.Path(), Size: st.Size(), ModUnix: st.ModTime().Unix(), IsFile: true, client: cliConf},
 				)
-				files.Total += w.Stat().Size()
+				files.Total += st.Size()
 			}
 		}
 	} else {
