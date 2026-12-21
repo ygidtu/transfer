@@ -123,6 +123,40 @@ export WORKBOX_PW='…'
 transfer -i report.pdf -o sftp://workbox/data/reports/
 ```
 
+### 具名端点（跨协议一行式传输）
+
+Host 块可以描述一个**完整端点**——协议加默认路径——于是传输两端都能用名字引用：
+
+```ssh-config
+Host lab
+    Protocol     ssh             # ssh|sftp|ftp|http|https|s3|file（缺省ssh）
+    HostName     lab.example.org
+    User         deploy
+    IdentityFile ~/.ssh/id_lab
+    BasePath     /data/dumps     # 该端点的默认落点路径
+
+Host store
+    Protocol     ftp
+    HostName     files.example.net
+    Port         2121
+    User         svc
+    Password     ${STORE_PW}
+    BasePath     /srv/uploads
+```
+
+```bash
+transfer -i lab -o store                 # /data/dumps  →  /srv/uploads
+transfer -i lab:/run21 -o store:/2026    # 追加拼接：/data/dumps/run21 → /srv/uploads/2026
+transfer -i lab -o ./local-backup        # 具名端点与普通本地路径随意混用
+```
+
+形态规则——设计目标是让 typo 永远不可能静默写错地方：
+
+- `alias:/abs/path` 必须是已配置别名；未知名字直接硬报错（绝不回落成本地路径）。
+- 裸 `alias` 命中配置块则按端点解析，未命中保持原有的本地路径语义（完全向后兼容）。每次解析都会播报：`endpoint "lab" resolved via config: ssh://lab.example.org:22/data/dumps`。
+- 单字母前缀（`c:/...`）永远按盘符看待，不进别名通道。
+- `s3` 形态下块的 `HostName` 即 AWS profile 名、`BasePath` 即 key 前缀；凭证/keepalive/代理各指令对具名端点与对 URI 完全同效。
+
 ### 主机匹配规则
 
 对源、目标以及代理端点分别独立生效：
@@ -136,6 +170,16 @@ transfer -i report.pdf -o sftp://workbox/data/reports/
 ### ${VAR} 变量展开
 
 配置值支持 `${NAME}` 与 `${NAME:-默认值}`，**只从 shell 环境变量展开**——配置文件内没有 include/source 机制；变量名须形如 `[A-Za-z_][A-Za-z0-9_]*`。引用了未设置且无默认值的变量时会产生日志告警（只报名字、绝不打印值），该字段置空。排查认证问题时加 `--debug`，观察诸如 `host workbox: password filled from config (value hidden)` 的日志行即可确认块确实命中。
+
+### Keepalive 调节（按主机，OpenSSH 同名指令）
+
+ssh/sftp 连接默认每 **15 秒**发送一次 `keepalive@openssh.com` 探测；**连续 3 次**失败即拆掉该传输层——死连接随即进入既有恢复轨道（读侧重拨续传；写侧快速失败落入账本）。按主机用 OpenSSH 同名指令调节，专用文件与 `~/.ssh/config` 均被认可：
+
+```ssh-config
+Host somebox
+    ServerAliveInterval   30    # 每30秒探测；0 = 完全关闭探测
+    ServerAliveCountMax   5     # 连续5次失败后拆链
+```
 
 ### 代理
 
@@ -288,7 +332,7 @@ sftp 下载可跨断网自愈：指数退避重连、Seek 回已消费偏移继�
 
 - 即使个别文件失败进程仍以退出码 0 结束（失败以 warning 形式记录）。在退出码聚合落地之前，自动化请以日志/账本存在性为准而不要只看退出状态。
 - ≥10 MiB 的文件仅按头部+尾部块校验；严格位于文件中部的损坏无法被发现。分块摘要已规划在账本 schema 之上（版本字段即为此预留）。
-- 静默半开 TCP 连接（对端消失且无 RST）只能经 OS 重传超时 eventually 察觉；彻底解决需要 sftp 层的按请求截止时间。
+- 静默半开 TCP 连接（对端消失且无 RST）现由 keepalive 探测识别并主动拆链（默认 ~45 秒判死：15s × 3 次连败；可按主机调节，见 [Keepalive 调节](#keepalive-调节按主机openssh-同名指令)）。仍在路线图上的是 sftp 层的按请求截止时间——让每个操作自身有界，而非仅依赖探测节奏。
 - FTP 在多个 worker 间共享单条控制连接——FTP 端点请使用 `-n 1`；本地/sftp/http 可自由并行。
 - 多进程并发写同一账本不合并（后写覆盖先写）。请给每个任务独立目录，或按进程设置 `TRANSFER_STATE_PATH`。
 

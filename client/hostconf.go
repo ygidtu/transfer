@@ -9,6 +9,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -35,7 +36,20 @@ type HostEntry struct {
 	Password     string
 	IdentityFile string // sftp专用私钥路径，支持~展开
 	Proxy        string // 该端点的代理URI（ssh://或socks5://…）；按端点生效，优先于全局-x/TRANSFER_PROXY
+
+	// keepalive调节（OpenSSH同名指令语义）：空串=未配置；"0"对Interval是显式关闭探测——
+	// 与Port等字段一样用字符串承载，避免int零值无法区分"未设置"与"显式0"的歧义。解析期已校验为非负整数。
+	ServerAliveInterval string
+	ServerAliveCountMax string
+
+	// 具名端点扩展：让 transfer -i source:/path -o dest 这类写法成立。
+	// Protocol=传输协议(缺省ssh)、BasePath=该端点的默认路径(裸别名时的落点，也是 alias:/sub 的拼接根)。
+	Protocol string
+	BasePath string
 }
+
+// endpointProtocols 具名端点允许的协议集合（sftp与ssh等价接入，归一化为ssh由clientFromProxy既有别名处理）。
+var endpointProtocols = map[string]bool{"ssh": true, "sftp": true, "ftp": true, "http": true, "https": true, "s3": true, "file": true}
 
 var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
 
@@ -251,6 +265,38 @@ func parseHostConfigMode(data []byte, lenient bool) ([]HostEntry, error) {
 		case "proxy":
 			// 代理URI支持${VAR}展开（跳板凭证可注入）；值含密码时告警也只报名字不报内容。
 			e.Proxy = strings.TrimSpace(expandVars(val, true))
+		case "serveraliveinterval":
+			v, err := parseNonNegInt(val)
+			if err != nil {
+				if lenient {
+					log.Warnf("line %d: ServerAliveInterval %v; directive ignored", i+1, err)
+					continue
+				}
+				return nil, fmt.Errorf("line %d: ServerAliveInterval %v", i+1, err)
+			}
+			e.ServerAliveInterval = v
+		case "serveralivecountmax":
+			v, err := parseNonNegInt(val)
+			if err != nil {
+				if lenient {
+					log.Warnf("line %d: ServerAliveCountMax %v; directive ignored", i+1, err)
+					continue
+				}
+				return nil, fmt.Errorf("line %d: ServerAliveCountMax %v", i+1, err)
+			}
+			e.ServerAliveCountMax = v
+		case "protocol":
+			proto := strings.ToLower(strings.TrimSpace(expandVars(val, false)))
+			if !endpointProtocols[proto] {
+				if lenient {
+					log.Warnf("line %d: Protocol %q unsupported; directive ignored", i+1, proto)
+					continue
+				}
+				return nil, fmt.Errorf("line %d: Protocol %q unsupported (want ssh|sftp|ftp|http|https|s3|file)", i+1, proto)
+			}
+			e.Protocol = proto
+		case "basepath":
+			e.BasePath = strings.TrimSpace(expandVars(val, true))
 		case "proxyjump":
 			if !lenient {
 				return nil, fmt.Errorf("line %d: unknown directive %q (use the Proxy directive with a full URI in transfer config files; ProxyJump is only understood from ~/.ssh/config)", i+1, key)
@@ -269,82 +315,9 @@ func parseHostConfigMode(data []byte, lenient bool) ([]HostEntry, error) {
 	return entries, nil
 }
 
-/*
-parseHostConfig 解析ssh/config风格的块结构：
-
-	# 仅整行注释；值内部（如密码里的'#'）不视为注释
-	Host backup-alias second-alias    # Host行可跟多个token，开启新块
-	    HostName   10.0.0.5           # 可省略，缺省用URI里的主机
-	    Port       21                 # URI未指定端口时补全
-	    User       ftpuser
-	    Password   ${FTP_PW}          # 支持${VAR}与${VAR:-默认值}展开
-
-关键字大小写不敏感；同一token出现在多个Host块时，首个匹配的块生效（ssh语义）。
-*/
+// parseHostConfig 严格模式入口（语义与格式约定见parseHostConfigMode文档注释）。
 func parseHostConfig(data []byte) ([]HostEntry, error) {
-	var entries []HostEntry
-	for i, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue // 整行注释
-		}
-
-		// 行内注释约定：空格后的#起视为注释（docker-compose惯例）。
-		// 密码里的'#'若未跟随在空格后则安全保留；变量展开发生在剥离之后，故${PW}的值不受影响。
-		if idx := strings.Index(line, " #"); idx >= 0 {
-			line = strings.TrimSpace(line[:idx])
-		}
-
-		fields := strings.Fields(line)
-		key := strings.ToLower(fields[0])
-
-		if key == "host" {
-			if len(fields) < 2 {
-				return nil, fmt.Errorf("line %d: Host requires at least one token", i+1)
-			}
-			var toks []string
-			for _, f := range fields[1:] {
-				if v := expandVars(f, false); v != "" {
-					toks = append(toks, v)
-				}
-			}
-			if len(toks) == 0 {
-				return nil, fmt.Errorf("line %d: Host tokens expanded to nothing", i+1)
-			}
-			entries = append(entries, HostEntry{Tokens: toks})
-			continue
-		}
-
-		if len(fields) < 2 {
-			return nil, fmt.Errorf("line %d: directive %q is missing a value", i+1, fields[0])
-		}
-		if len(entries) == 0 {
-			return nil, fmt.Errorf("line %d: directive %q appears before any Host block", i+1, fields[0])
-		}
-
-		e := &entries[len(entries)-1]
-		val := strings.Join(fields[1:], " ") // ssh语义：值取到行尾，含空格的值无需引号
-		switch key {
-		case "hostname", "host_name":
-			e.HostName = expandVars(val, true)
-		case "port":
-			e.Port = strings.TrimSpace(expandVars(val, true))
-		case "user":
-			e.User = expandVars(val, true)
-		case "password":
-			// 与其他字段一致地按名字告警缺失变量（绝不打印值）；旧版此处传false与注释意图相悖——
-			// 密码变量缺失导致的匿名连接失败恰恰是最需要提示的场景。
-			e.Password = expandVars(val, true)
-		case "identityfile", "identity_file", "identity":
-			e.IdentityFile = expandHome(strings.TrimSpace(expandVars(val, true)))
-		case "proxy":
-			// 代理URI支持${VAR}展开（跳板凭证可注入）；值含密码时告警也只报名字不报内容。
-			e.Proxy = strings.TrimSpace(expandVars(val, true))
-		default:
-			return nil, fmt.Errorf("line %d: unknown directive %q", i+1, fields[0])
-		}
-	}
-	return entries, nil
+	return parseHostConfigMode(data, false)
 }
 
 // isIPLiteral 判断host是否为IP字面量（决定HostName地址替换是否安全：别名才替换）
@@ -389,12 +362,117 @@ func applyHostDefaults(p *Proxy, entries []HostEntry) {
 		if e.IdentityFile != "" && p.IdentityFile == "" {
 			p.IdentityFile = e.IdentityFile
 		}
+		if e.ServerAliveInterval != "" && p.ServerAliveInterval == -1 {
+			n, _ := strconv.Atoi(e.ServerAliveInterval) // 解析期已保证合法
+			p.ServerAliveInterval = n
+		}
+		if e.ServerAliveCountMax != "" && p.ServerAliveCountMax == -1 {
+			n, _ := strconv.Atoi(e.ServerAliveCountMax)
+			p.ServerAliveCountMax = n
+		}
 		if !isIPLiteral(p.Host) && e.HostName != "" {
 			log.Infof("resolving %s -> %s via config HostName", p.Host, e.HostName)
 			p.Host = e.HostName
 		}
 		return // 首个匹配生效（ssh语义）
 	}
+}
+
+/*
+resolveEndpointAlias 把命令行形态解析为具名端点（配置注册表能力）：
+
+	alias:/sub/path   冒号形态——必须命中已配置别名，未知别名是硬错误（typo绝不静默变本地路径）
+	alias             裸token——命中别名则远程，未命中回落本地路径（向后兼容既有工作流）
+	x:/...            单字母前缀按Windows盘符看待，不视为别名
+	含"://"的输入一律不处理（既有URI语义优先）
+
+返回 handled=false 表示调用方按旧逻辑（URI/本地路径）继续。命中时构造完整Proxy：
+协议取块内Protocol(缺省ssh)、地址取HostName(缺省token本身)、端口/凭证/identity/keepalive
+同规则补全、路径= BasePath 与 :/sub 部分的拼接（裸token时即BasePath，未配BasePath又没给
+路径 → 明确报错，绝不猜）。s3形态下Host即profile名。
+*/
+func resolveEndpointAlias(input string, entries []HostEntry) (*Proxy, bool, error) {
+	input = strings.TrimSpace(input)
+	if input == "" || strings.Contains(input, "://") {
+		return nil, false, nil
+	}
+
+	var alias, rest string
+	colonForm := false
+	if i := strings.Index(input, ":"); i >= 0 {
+		alias, rest = input[:i], input[i+1:]
+		colonForm = true
+		if len(alias) < 2 { // Windows盘符（c:/、D:\…）绝不进别名通道
+			return nil, false, nil
+		}
+		if rest != "" && !strings.HasPrefix(rest, "/") {
+			return nil, false, fmt.Errorf("endpoint %q looks like an alias reference but missing path after ':' (write %s:/path, or %s alone for its BasePath)", input, alias, alias)
+		}
+	} else {
+		if strings.ContainsAny(input, `/\`) || !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`).MatchString(input) {
+			return nil, false, nil // 带路径分隔符/非法别名字符 → 就是普通本地路径
+		}
+		alias = input
+	}
+
+	e := findHostEntry(entries, alias)
+	if e == nil {
+		if colonForm {
+			return nil, false, fmt.Errorf("unknown endpoint alias %q: define a Host block for it (Protocol/BasePath/…) or write a full URI", alias)
+		}
+		return nil, false, nil // 裸token未命中别名 → 本地路径旧语义
+	}
+
+	proto := e.Protocol
+	if proto == "" {
+		proto = "ssh"
+	}
+	host := e.HostName
+	if host == "" {
+		host = alias // 别名本身可解析（内网DNS/hosts）时也允许
+	}
+
+	path := e.BasePath
+	if rest != "" {
+		path = strings.TrimSuffix(path, "/") + rest // BasePath空时即rest原样
+	}
+	if path == "" && proto == "s3" {
+		path = "/" // 与既有 "s3://"（CreateProxy空路径归一）语义对齐
+	}
+	if path == "" && proto != "s3" && proto != "file" {
+		return nil, false, fmt.Errorf("endpoint %q has no path: give %s:/some/path or set BasePath in its config block", input, alias)
+	}
+
+	port := e.Port
+	if port == "" && proto == "ssh" {
+		port = "22" // 与NewSftp既有缺省一致；构造期显式化便于URL/日志呈现
+	}
+
+	u := &url.URL{Scheme: proto}
+	if host != "" {
+		u.Host = host
+		if port != "" {
+			u.Host = net.JoinHostPort(host, port)
+		}
+	}
+	p := &Proxy{
+		Host: host, Port: port, Scheme: proto,
+		Username: e.User, Password: e.Password, IdentityFile: e.IdentityFile,
+		Path: path, URL: u,
+		ServerAliveInterval: -1, ServerAliveCountMax: -1,
+	}
+	if e.ServerAliveInterval != "" {
+		p.ServerAliveInterval, _ = strconv.Atoi(e.ServerAliveInterval)
+	}
+	if e.ServerAliveCountMax != "" {
+		p.ServerAliveCountMax, _ = strconv.Atoi(e.ServerAliveCountMax)
+	}
+	shown := host
+	if port != "" {
+		shown = net.JoinHostPort(host, port)
+	}
+	log.Infof("endpoint %q resolved via config: %s://%s%s", input, proto, shown, path)
+	return p, true, nil
 }
 
 // applyEnvDefaults 全局环境变量兜底：仅填充前面所有来源都没给出的字段
@@ -428,6 +506,17 @@ func applyDefaultSSHUser(p *Proxy) {
 	}
 	p.Username = user.Username
 	log.Debugf("host %s: user defaulted to OS account", p.Host)
+}
+
+// parseNonNegInt 校验keepalive类指令取值：${VAR}展开后必须是非负整数；返回规范化字符串
+// （""空串在调用方字段上表示"未设置"哨兵，"0"是合法的显式关闭）。错误文本不含原值细节之外的信息。
+func parseNonNegInt(val string) (string, error) {
+	trimmed := strings.TrimSpace(expandVars(val, false))
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 0 {
+		return "", fmt.Errorf("value %q is not a non-negative integer", trimmed)
+	}
+	return strconv.Itoa(n), nil
 }
 
 /*

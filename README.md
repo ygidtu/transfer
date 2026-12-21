@@ -123,6 +123,40 @@ export WORKBOX_PW='…'
 transfer -i report.pdf -o sftp://workbox/data/reports/
 ```
 
+### Named endpoints (one-line transfers across protocols)
+
+A Host block can describe a complete endpoint — protocol plus default path — so both sides of a transfer can be referenced by name:
+
+```ssh-config
+Host lab
+    Protocol     ssh             # ssh|sftp|ftp|http|https|s3|file (default ssh)
+    HostName     lab.example.org
+    User         deploy
+    IdentityFile ~/.ssh/id_lab
+    BasePath     /data/dumps     # this endpoint's default landing path
+
+Host store
+    Protocol     ftp
+    HostName     files.example.net
+    Port         2121
+    User         svc
+    Password     ${STORE_PW}
+    BasePath     /srv/uploads
+```
+
+```bash
+transfer -i lab -o store                 # /data/dumps  →  /srv/uploads
+transfer -i lab:/run21 -o store:/2026    # appended to BasePath: /data/dumps/run21 → /srv/uploads/2026
+transfer -i lab -o ./local-backup        # named endpoints mix freely with plain local paths
+```
+
+Form rules — designed so a typo can never silently write to the wrong place:
+
+- `alias:/abs/path` requires a configured alias; an unknown name is a hard error (never falls back to a local path).
+- A bare `alias` resolves as an endpoint when a block matches, otherwise keeps its ordinary local-path meaning (full backward compatibility). Every resolution is announced: `endpoint "lab" resolved via config: ssh://lab.example.org:22/data/dumps`.
+- Single-letter prefixes (`c:/...`) are always drive letters, never aliases.
+- For `s3`, the block's `HostName` is the AWS profile name and `BasePath` the key prefix; credentials/keepalive/proxy directives apply to named endpoints exactly as they do to URIs.
+
 ### Host matching rules
 
 Applied independently to the source, the target and any proxy endpoint:
@@ -136,6 +170,16 @@ Applied independently to the source, the target and any proxy endpoint:
 ### `${VAR}` expansion
 
 Values support `${NAME}` and `${NAME:-default}`, expanded **from shell environment variables only** — there is no include/source mechanism inside the config, and names must look like `[A-Za-z_][A-Za-z0-9_]*`. A referenced variable that is unset and has no default produces a log warning naming the variable (never its value) and yields an empty field — when debugging auth failures, run with `--debug` and look for lines such as `host workbox: password filled from config (value hidden)` to confirm a block was actually matched.
+
+### Keepalive tuning (per-host, OpenSSH names)
+
+ssh/sftp connections probe with `keepalive@openssh.com` every **15 s** by default and close a transport after **3 consecutive** probe failures — the dead connection then flows into the existing recovery paths (reads re-dial and resume; writes fail fast into the ledger). Tune per host with the OpenSSH directive names, honored in dedicated files and in `~/.ssh/config` alike:
+
+```ssh-config
+Host somebox
+    ServerAliveInterval   30    # probe every 30 s; 0 disables probing entirely
+    ServerAliveCountMax   5     # tear down after 5 consecutive failures
+```
 
 ### Proxies
 
@@ -288,7 +332,7 @@ sftp downloads self-heal across network drops: reconnect with exponential backof
 
 - The process exits 0 even when individual files fail (failures are logged as warnings). Until exit-code aggregation lands, drive automation from logs/ledger presence rather than exit status alone.
 - Files ≥10 MiB are checksummed by head+tail chunks; corruption strictly in the middle is not detected. Chunk-level digests are planned on top of the ledger schema (versioned for this).
-- A silently half-open TCP connection (peer vanishes without RST) surfaces only through OS retransmission timeouts; full resolution requires per-request deadlines in the sftp layer.
+- A silently half-open TCP connection (peer vanishes without RST) is now detected by the keepalive probe and the transport torn down (default ~45 s: 15 s × 3 failures; tunable per host, see [keepalive tuning](#keepalive-tuning-per-host-openssh-names)). What remains on the roadmap is per-request deadlines inside the sftp layer, which would bound every individual operation rather than relying on probe cadence.
 - FTP shares one control connection across workers — use `-n 1` with FTP endpoints; local/sftp/http scale freely.
 - Concurrent processes sharing a ledger do not merge (last writer wins). Give each task its own directory, or set `TRANSFER_STATE_PATH` per process.
 

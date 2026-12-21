@@ -147,28 +147,83 @@ func sshConfig(username, password, rsa string) (*ssh.ClientConfig, error) {
 }
 
 /*
+keepAliveTarget 探测循环依赖的最小接口（*ssh.Client天然满足；测试注入假实现验证连败拆链语义）。
+*/
+type keepAliveTarget interface {
+	SendRequest(name string, wantReply bool, payload []byte) (bool, []byte, error)
+	Close() error
+}
+
+/*
+runKeepAlive OpenSSH ServerAlive* 语义的执行体：
+
+	探测成功 → 失败计数清零；失败 → 计数+1，达到 countMax 即网络层Close该连接。
+
+拆链（而非仅退出goroutine）是判死后的正确动作：本地Close不等待任何网络往返，
+死传输上滞留的请求随之快速失败——读流落入retryReader→ensureReconnected的既有自愈轨道，
+写流快速报错计入本轮失败由账本续传兜底。这把"半开黑洞"的暴露时间从OS重传超时（分钟级）
+压到 interval×countMax（默认45s）。间隔与次数来自per-host配置（Proxy.ServerAlive*，
+-1走内置默认15s/3；Interval=0则调用方根本不会启动本循环）。
+*/
+func runKeepAlive(c keepAliveTarget, interval time.Duration, countMax int) {
+	if countMax < 1 {
+		countMax = 1
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	fails := 0
+	for range ticker.C {
+		if _, _, err := c.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			fails++
+			log.Debugf("ssh keepalive probe failed (%d/%d): %v", fails, countMax, err)
+			if fails >= countMax {
+				log.Warnf("ssh keepalive: %d consecutive failures; closing dead transport", fails)
+				_ = c.Close()
+				return
+			}
+			continue
+		}
+		fails = 0
+	}
+}
+
+/*
+resolveKeepAlive 把端点配置（-1哨兵=未设置）解析为运行参数；第二个返回值为false表示显式关闭探测。
+默认立场保持既有实战值：15s间隔、连败3次拆链（CountMax对齐OpenSSH上游默认）。
+*/
+func resolveKeepAlive(p *Proxy) (time.Duration, int, bool) {
+	intervalSec, countMax := 15, 3
+	if p != nil {
+		if p.ServerAliveInterval >= 0 {
+			intervalSec = p.ServerAliveInterval
+		}
+		if p.ServerAliveCountMax >= 0 {
+			countMax = p.ServerAliveCountMax
+		}
+	}
+	if intervalSec == 0 {
+		return 0, 0, false // 显式关闭
+	}
+	return time.Duration(intervalSec) * time.Second, countMax, true
+}
+
+/*
 startKeepAlive x/crypto的ssh包没有内置keepalive（ClientConfig也不提供该选项），
 用OpenSSH风格探测请求维持链路活跃，防NAT/防火墙在慢速大文件传输的空闲窗口断连。
-连接关闭后下一次SendRequest报错、goroutine自然退出；读侧错误由retryReader负责恢复。
-
-已知限制：对"静默半开"(服务端消失无RST)的探测失败不会主动拆链，仍依赖OS层TCP超时兜底；
-彻底解决需要支持per-request context的sftp实现（技术路线中的后续项）。
+间隔/判死次数按端点配置（ServerAliveInterval/ServerAliveCountMax，默认15s/3；Interval=0显式关闭）。
+探测连败达到上限会主动拆掉死传输（见runKeepAlive），读侧恢复由retryReader/ensureReconnected接手；
+写侧则快速失败交由账本下轮续传。
 */
 func (cliConf *SftpClient) startKeepAlive() {
-	c := cliConf.sshClient // spawn时绑定当前连接；重连会为新链路另生实例，旧的对死传输探测失败后≤15s内自退——避免"每次重连留下一个跟着字段漂移到新客户端而永不死亡的goroutine"式保活增殖
-	go func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			if c == nil {
-				return
-			}
-			if _, _, err := c.SendRequest("keepalive@openssh.com", true, nil); err != nil {
-				log.Debugf("ssh keepalive stopped: %v", err)
-				return
-			}
-		}
-	}()
+	interval, countMax, on := resolveKeepAlive(cliConf.Host)
+	if !on {
+		return // ServerAliveInterval 0：显式关闭，不起探测
+	}
+	c := cliConf.sshClient // spawn时绑定当前连接；重连会为新链路另生实例，旧实例连败后自拆自退——避免"跟着字段漂移到新客户端而永不死亡"的保活增殖
+	if c == nil {
+		return
+	}
+	go runKeepAlive(c, interval, countMax)
 }
 
 // sshClient generate ssh client by id_rsa or password

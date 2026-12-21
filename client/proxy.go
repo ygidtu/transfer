@@ -25,6 +25,11 @@ type Proxy struct {
 
 	// IdentityFile sftp私钥路径，由config的IdentityFile补全（空则走--rsa/默认链路）
 	IdentityFile string
+
+	// keepalive调节（-1=未设置走内置默认；0对Interval=显式关闭探测）。哨兵必须显式初始化，
+	// 见CreateProxy——Go零值0会被误读为"显式关闭"。
+	ServerAliveInterval int
+	ServerAliveCountMax int
 }
 
 /*
@@ -50,6 +55,10 @@ func CreateProxy(proxy string) (*Proxy, error) {
 		Scheme:   strings.ToLower(u.Scheme),
 		URL:      u,
 		Path:     normalizeWindowsDrivePath(u.Path), // Windows盘符file URI还原，POSIX无操作
+
+		// keepalive哨兵：-1=未配置（消费端解析为内置默认15s/3）。必须显式置位——见Proxy字段注释。
+		ServerAliveInterval: -1,
+		ServerAliveCountMax: -1,
 	}
 
 	if p.Path == "" {

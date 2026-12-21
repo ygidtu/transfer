@@ -8,9 +8,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Release discipline: version numbers are bumped by the maintainer at release time only — never
 mid-session. Ad-hoc builds carry the git hash, not a version number.
 
+## [0.2.3] - 2026-12-21
+
+Current release, on top of the 0.2.2 line.
+
+### Added
+
+- **Per-host keepalive tuning with enforcement**: `ServerAliveInterval` / `ServerAliveCountMax`
+  directives (OpenSSH names, honored in dedicated config files and in the `~/.ssh/config`
+  fallback alike). Defaults keep the proven stance — probe every 15 s, tear down after 3
+  consecutive failures — and `Interval 0` disables probing per host. The teardown is the point:
+  a dead transport is now closed at the network layer (~45 s worst case instead of waiting on
+  OS retransmission timeouts), feeding dead connections straight into the existing read-side
+  re-dial or write-side fail-fast + ledger paths. Keepalive logic extracted behind a minimal
+  interface so the failure/teardown/reset semantics are unit-locked.
+- **Named endpoints — the config file becomes a multi-protocol endpoint registry**: a Host block
+  can now carry `Protocol` (ssh|sftp|ftp|http|https|s3|file) and `BasePath`, enabling
+  `transfer -i lab -o store`, `transfer -i lab:/run21 -o store:/2026`, and mixing named endpoints
+  with plain local paths. Safety rules are first-class: the `alias:/path` form hard-errors on
+  unknown aliases (a typo can never silently write to a local path), bare tokens keep full
+  backward compatibility by falling back to local-path meaning when unmatched, every resolution
+  is announced in the log, single-letter prefixes are always drive letters, and s3 aliases map
+  HostName→profile with BasePath as the key prefix. All credential/keepalive/proxy directives
+  apply to named endpoints exactly as to URIs. Full-chain E2E (config alias → in-process
+  SSH/SFTP server → real transfer with byte verification) added; suite at 57 cases.
+
 ## [0.2.2] - 2026-12-15
 
-Current release. Contains everything below; binaries stamped with this version must match the
+The 0.2.2 line. Contains everything below; binaries stamped with this version match the
 git tree they were built from (see `--version` output for the git hash).
 
 ### Added

@@ -157,7 +157,16 @@ func InitClient(option *base.Options) (*Transfer, error) {
 	// 旧版"全局单一proxy变量共享三处客户端"由此升级为每端点独立解析，直连语义在无任何来源时保持不变。
 	pickProxy := func(p *Proxy) (*Proxy, error) { return pickEndpointProxy(p, hostEntries, opt.Proxy) }
 
-	sourceP, err := CreateProxy(localFileURIIfNeeded(opt.Source))
+	// parseEndpoint 统一端点入口：具名别名（alias:/path 或裸alias命中配置块）优先展开；
+	// 其余输入走既有URI/本地路径语义——两种世界互不干扰，别名错误绝不回落成本地路径。
+	parseEndpoint := func(raw string) (*Proxy, error) {
+		if p, handled, aerr := resolveEndpointAlias(raw, hostEntries); handled || aerr != nil {
+			return p, aerr
+		}
+		return CreateProxy(localFileURIIfNeeded(raw))
+	}
+
+	sourceP, err := parseEndpoint(opt.Source)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode source path: %v", err)
 	}
@@ -207,7 +216,7 @@ func InitClient(option *base.Options) (*Transfer, error) {
 			return nil, fmt.Errorf("please set target file/directory")
 		}
 
-		targetP, err := CreateProxy(localFileURIIfNeeded(opt.Target))
+		targetP, err := parseEndpoint(opt.Target)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode target path: %v", err)
 		}
