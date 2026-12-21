@@ -59,26 +59,25 @@ Remote→remote transfers relay through the machine running transfer by design (
 | Scheme | Syntax | Defaults & notes |
 |--------|--------|------------------|
 | *(local)* | `./relative/path` or `C:\Windows\path` | bare paths are converted to file URIs automatically, per platform rules |
-| `ssh`, `sftp` | `ssh://[user[:password]@]host[:port]/remote/path` | port 22; auth via [credentials](#config-file-sshconfig-style) or keys — prefer those over inline passwords; `sftp://` is an alias of `ssh://`; when nothing supplies a user at all, the OS account name is used as fallback |
+| `ssh`, `sftp` | `ssh://[user[:password]@]host[:port]/remote/path` | port 22; auth via [credentials](#where-the-config-file-lives) or keys — prefer those over inline passwords; `sftp://` is an alias of `ssh://`; when nothing supplies a user at all, the OS account name is used as fallback |
 | `ftp` | `ftp://[user[:password]@]host[:port]/dir` | port 21; works with both LIST- and MLSD-style servers |
 | `http`, `https` | `https://host[:port]/path` | read-only: any static server works for single files; directory listings require the paired transfer-server protocol (see [examples](#paired-http-server-mode)) |
 | `s3` | `s3://profile[/key-prefix]` | `profile` selects an AWS profile — see [S3 setup](#s3--minio-compatible-storage) for the exact file layout this expects; bare `s3` without `://` is a local path, not a scheme |
 
 ## Credentials and proxies
 
-Read this section before the examples: it defines the host aliases (`workbox`, `backup`, …) that every example command then uses. URIs may carry `user:password` inline — that still works everywhere for backward compatibility, but special characters must be percent-encoded (`@ : / # ?`) and secrets become visible via the process list. The config file removes both problems; after setup, URIs only describe *where*.
+The config file does three jobs in one place: **credentials** per host, **connection tuning** (proxy, keepalive), and **named endpoints** (protocol + default path, enabling `transfer -i lab -o store`). One file, one block per host, every directive explained once below.
 
-### Config file (ssh/config style)
 
-The tool looks for a credentials config in this order — **first existing file wins**, and it only ever reads the file, never creates or writes one anywhere:
+### Where the config file lives
+
+Discovery order, first existing file wins — the tool only ever reads it, never creates or writes one:
 
 1. `--config/-c <path>` — explicit path; must exist, typos are fatal rather than ignored
 2. `$TRANSFER_CONFIG` environment variable (`~` expanded)
 3. `./transfer.conf` in the working directory (handy for per-project overrides)
 4. OS config dir: macOS `~/Library/Application Support/transfer/config`, Linux `~/.config/transfer/config`, Windows `%AppData%\transfer\config`
-5. OpenSSH's own `~/.ssh/config` — **last-resort fallback only**, parsed in a tolerant mode described below
-
-The last entry means an alias that already exists for ssh keeps working here with zero duplication: after nothing else matched, `sftp://ss/...` resolves `ss` through your existing OpenSSH configuration. Because that file is written for OpenSSH rather than this tool, it alone gets lenient treatment — unknown directives are skipped (logged under `--debug`) instead of failing the run; `Host`, `HostName`, `User`, `Port` and `IdentityFile` map as usual, and a single-hop `ProxyJump <host>[:port]` becomes the equivalent per-host `Proxy ssh://<host>` entry. Multi-hop ProxyJump chains are reported and ignored (no leg is guessed), and parsing stops at the first `Match` line so conditional sections can never leak settings onto other hosts. Your dedicated transfer files keep strict semantics: an unknown directive there remains a fatal typo check.
+5. OpenSSH's own `~/.ssh/config` — **last-resort fallback only**, parsed tolerantly (unknown directives skipped, `ProxyJump` mapped, parsing stops at `Match`; dedicated files keep strict fatal-on-typo semantics)
 
 Create it once, e.g.:
 
@@ -86,129 +85,124 @@ Create it once, e.g.:
 mkdir -p ~/.config/transfer && ${EDITOR:-vi} ~/.config/transfer/config
 ```
 
-Format — ssh/config blocks; a full-line comment starts with `#`, and `" #"` (space before hash) starts an inline comment so passwords containing `#` stay safe:
+### The whole design in one file
+
+Every directive, one canonical example; later sections reference this file instead of repeating snippets. Comment convention: `#` starts a full-line comment, `" #"` (space before hash) starts an inline comment — passwords containing `#` are safe unless preceded by a space.
 
 ```ssh-config
-Host backup bastion-1               # one block may serve several alias tokens
-    HostName   192.0.2.10           # real address behind the aliases (see matching rules)
-    Port       21                   # used only when the URI omits a port
-    User       ftpuser
-    Password   ${FTP_PW}            # ${VAR} / ${VAR:-fallback}, expanded from shell env
+Host workbox                        # plain URI use: sftp://workbox/... inherits user+key+tuning
+    HostName          w.example.com
+    User              deploy
+    IdentityFile      ~/.ssh/id_work        # per-host key (~ supported); wins over -r if both set
+    ServerAliveInterval 30          # probe every 30 s (default 15; 0 disables probing)
+    ServerAliveCountMax   5         # tear down after 5 consecutive failures (default 3)
+    # Proxy           ssh://jump.example.com   # uncomment to route this host through a jump
 
-Host workbox                        # ← the alias every example below uses
-    HostName   w.example.com
-    User       deploy
-    IdentityFile ~/.ssh/id_work     # per-host key for ssh/sftp (~ supported)
-    # Proxy      ssh://jump.example.com    # optional: route this host through a jump proxy (see Proxies)
+Host backup bastion-1               # one block, several aliases; ftp credentials
+    HostName          192.0.2.10
+    Port              21            # used only when the URI omits a port
+    User              ftpuser
+    Password          ${FTP_PW}     # ${VAR} / ${VAR:-fallback} expand from shell env
+
+Host lab                            # named endpoint: usable as  transfer -i lab
+    Protocol          ssh           # ssh|sftp|ftp|http|https|s3|file (default ssh)
+    HostName          lab.example.org
+    User              deploy
+    IdentityFile      ~/.ssh/id_lab
+    BasePath          /data/dumps   # default path; 'lab:/run21' appends to it
+
+Host store                          # named endpoint: usable as  transfer -o store
+    Protocol          ftp
+    HostName          files.example.net
+    Port              2121
+    User              svc
+    Password          ${STORE_PW}
+    BasePath          /srv/uploads
+
+Host nat-files                      # host reached through a local SOCKS entry
+    HostName          198.51.100.7
+    User              svc
+    Password          ${NAT_PW:-default-pw}
+    Proxy             socks5://127.0.0.1:1080
 ```
 
-### Minimal end-to-end example
+### Directive reference
 
-Three artifacts, same screen, one host token — this is the whole workflow:
+| Directive | What it does |
+|-----------|--------------|
+| `Host` tokens | open a block; match the URI host exactly (case-insensitive), **first matching block wins**, no wildcards ever |
+| `HostName` | real address behind the aliases; IP-literal URIs are never rewritten |
+| `Port` | default port, filled only when the URI omits one |
+| `User` / `Password` | credentials; values support `${VAR}` expansion; never logged |
+| `IdentityFile` | ssh private key for the host (`~` expanded); takes precedence over `-r` |
+| `Proxy` | per-endpoint proxy URI — schemes depend on endpoint type (see [Proxies](#proxies)) |
+| `ProxyJump` | OpenSSH single-hop form, understood **only** from `~/.ssh/config` (maps to `Proxy ssh://host`) |
+| `ServerAliveInterval` / `ServerAliveCountMax` | keepalive probe seconds / consecutive failures before teardown (defaults 15 / 3; `Interval 0` disables) |
+| `Protocol` + `BasePath` | turn the alias into a complete named endpoint (see [Using it](#using-it-endpoint-forms)) |
 
-```ssh-config
-# 1) ~/.config/transfer/config (or ./transfer.conf; discovery order above)
-Host workbox
-    User     deploy
-    Password ${WORKBOX_PW}          # value comes from the environment, never lives here
-```
-
-```bash
-# 2) export the secret in your shell (loaded by any rc file / secret manager you like)
-export WORKBOX_PW='…'
-```
-
-```bash
-# 3) run transfer — no password anywhere on the command line; "workbox" matches the block above
-transfer -i report.pdf -o sftp://workbox/data/reports/
-```
-
-### Named endpoints (one-line transfers across protocols)
-
-A Host block can describe a complete endpoint — protocol plus default path — so both sides of a transfer can be referenced by name:
-
-```ssh-config
-Host lab
-    Protocol     ssh             # ssh|sftp|ftp|http|https|s3|file (default ssh)
-    HostName     lab.example.org
-    User         deploy
-    IdentityFile ~/.ssh/id_lab
-    BasePath     /data/dumps     # this endpoint's default landing path
-
-Host store
-    Protocol     ftp
-    HostName     files.example.net
-    Port         2121
-    User         svc
-    Password     ${STORE_PW}
-    BasePath     /srv/uploads
-```
-
-```bash
-transfer -i lab -o store                 # /data/dumps  →  /srv/uploads
-transfer -i lab:/run21 -o store:/2026    # appended to BasePath: /data/dumps/run21 → /srv/uploads/2026
-transfer -i lab -o ./local-backup        # named endpoints mix freely with plain local paths
-```
-
-Form rules — designed so a typo can never silently write to the wrong place:
-
-- `alias:/abs/path` requires a configured alias; an unknown name is a hard error (never falls back to a local path).
-- A bare `alias` resolves as an endpoint when a block matches, otherwise keeps its ordinary local-path meaning (full backward compatibility). Every resolution is announced: `endpoint "lab" resolved via config: ssh://lab.example.org:22/data/dumps`.
-- Single-letter prefixes (`c:/...`) are always drive letters, never aliases.
-- For `s3`, the block's `HostName` is the AWS profile name and `BasePath` the key prefix; credentials/keepalive/proxy directives apply to named endpoints exactly as they do to URIs.
-
-### Host matching rules
+### Matching rules
 
 Applied independently to the source, the target and any proxy endpoint:
 
-- A `Host` token matches the **URI host as written** (so an alias like `sftp://workbox/…` matches before any address resolution); comparison is case-insensitive; **the first matching block wins**.
-- Matching is exact per token — there are **no wildcard patterns**: ssh-style `Host *.example.com` / `Host *` blocks are not supported and will never match.
-- Config values **fill gaps only** — anything explicit in the URI always takes precedence (full backward compatibility).
-- If the URI host is not an IP literal and the block defines `HostName`, the address resolves to it, so `-o ssh://workbox/data` behaves like an ssh alias; IP literals are never rewritten.
-- For `ssh://` endpoints with no user from any source, the current OS account name is used as last resort (that's why a bare `ssh://host/...` can sometimes "just work").
+- A `Host` token matches the **URI host as written** (aliases match before any address resolution); comparison is case-insensitive; first match wins.
+- Matching is exact per token — **no wildcard patterns**: ssh-style `Host *.example.com` / `Host *` are not supported and will never match.
+- Config values **fill gaps only** — anything explicit in the URI always takes precedence.
+- Non-IP hosts resolve through `HostName`, so `ssh://workbox/data` behaves like an ssh alias.
+- For `ssh://` endpoints with no user from any source, the current OS account is the last resort (that is why a bare `ssh://host/...` can sometimes "just work").
+- `${VAR}` expands from shell environment only (no include/source mechanism; names match `[A-Za-z_][A-Za-z0-9_]*`); unset-without-default warns by name and yields empty — with `--debug`, lines like `host workbox: password filled from config (value hidden)` confirm a block actually matched.
 
-### `${VAR}` expansion
+### Using it: endpoint forms
 
-Values support `${NAME}` and `${NAME:-default}`, expanded **from shell environment variables only** — there is no include/source mechanism inside the config, and names must look like `[A-Za-z_][A-Za-z0-9_]*`. A referenced variable that is unset and has no default produces a log warning naming the variable (never its value) and yields an empty field — when debugging auth failures, run with `--debug` and look for lines such as `host workbox: password filled from config (value hidden)` to confirm a block was actually matched.
+**URI form** — any block can back a URI; the block supplies credentials/tuning, the URI supplies the path:
 
-### Keepalive tuning (per-host, OpenSSH names)
-
-ssh/sftp connections probe with `keepalive@openssh.com` every **15 s** by default and close a transport after **3 consecutive** probe failures — the dead connection then flows into the existing recovery paths (reads re-dial and resume; writes fail fast into the ledger). Tune per host with the OpenSSH directive names, honored in dedicated files and in `~/.ssh/config` alike:
-
-```ssh-config
-Host somebox
-    ServerAliveInterval   30    # probe every 30 s; 0 disables probing entirely
-    ServerAliveCountMax   5     # tear down after 5 consecutive failures
+```bash
+transfer -i report.pdf -o sftp://workbox/data/reports/      # user+key from the workbox block above
+transfer -i export.csv -o ftp://backup/uploads/             # user+password+port from the backup block
 ```
+
+End-to-end with an env-injected secret — three steps, using the `store` block above:
+
+```bash
+export STORE_PW='…'                          # secret lives only in the environment
+transfer -i export.csv -o store:/2026        # → files.example.net:2121, lands at /srv/uploads/2026
+```
+
+**Named endpoint form** — blocks with `Protocol`/`BasePath` (lab, store above) work as bare names, with optional appended paths:
+
+```bash
+transfer -i lab -o store                 # /data/dumps  →  /srv/uploads
+transfer -i lab:/run21 -o store:/2026    # both BasePaths extended: /data/dumps/run21 → /srv/uploads/2026
+transfer -i lab -o ./local-backup        # named endpoints mix freely with plain local paths
+```
+
+Form rules, designed so a typo can never silently write to the wrong place: `alias:/abs/path` requires a configured alias (unknown names hard-error, never fall back to local); a bare `alias` resolves as endpoint if a block matches, otherwise keeps ordinary local-path meaning; single-letter prefixes (`c:/...`) are always drive letters; every resolution is announced (`endpoint "lab" resolved via config: ssh://lab.example.org:22/data/dumps`). For `s3`, `HostName` is the AWS profile and `BasePath` the key prefix.
 
 ### Proxies
 
-The proxy used for an endpoint is resolved, highest priority first:
+The proxy for an endpoint is resolved, highest priority first: **config-block `Proxy` directive** (per-host, e.g. the nat-files block above) → **`--proxy/-x` flag** (whole run) → **`$TRANSFER_PROXY` env** (global fallback). Nothing configured → direct connections, exactly as before proxies existed. Whichever source supplies it, the jump/proxy endpoint itself receives the same credential completion: `-x ssh://jump.example.com` can be fully credentialed from its own block or `TRANSFER_USERNAME/PASSWORD`. Malformed proxy URIs fail fast without echoing the URI text.
 
-1. `Proxy` directive of the matching config block — per-host, e.g. under `Host nat-files`: `Proxy socks5://127.0.0.1:1080`
-2. `--proxy/-x <uri>` flag — applies to whichever endpoint this run talks to
-3. `$TRANSFER_PROXY` environment variable — global fallback
-
-Nothing configured → direct connections, exactly as before proxies existed. Whichever source supplies it, the jump/proxy endpoint itself receives the same credential completion: a bare `-x ssh://jump.example.com` can be fully credentialed from its own Host block or `TRANSFER_USERNAME/PASSWORD` without argv ever containing a secret. Malformed proxy URIs fail fast with an error that never echoes the URI text (it may embed a password).
-
-Accepted schemes depend on the endpoint type — a proxy set for one type does **not** silently apply to another (`-x ssh://…` against an HTTP source is a configuration error, not a fallback to direct):
+Accepted schemes depend on the endpoint type — a proxy set for one type never silently applies to another (`-x ssh://…` against an HTTP source is an error, not a fallback):
 
 | Endpoint | Accepted proxy schemes | Behavior |
 |----------|------------------------|----------|
-| ssh / sftp | `ssh://`, `socks5://` | the jump host dials through a second SSH session; any other scheme is rejected explicitly |
+| ssh / sftp | `ssh://`, `socks5://` | jump host dials through a second SSH session; other schemes rejected explicitly |
 | http(s) source/target, S3 | `http://`, `https://` (SOCKS where the runtime supports it) | applied via the standard HTTP transport |
+
+### Keepalive
+
+ssh/sftp connections probe with `keepalive@openssh.com` every **15 s** by default and close a transport after **3 consecutive** failures — dead connections then flow into the existing recovery paths (reads re-dial and resume, writes fail fast into the ledger). Tune per host with the two `ServerAlive*` directives shown in the canonical file; `Interval 0` disables probing for hosts behind servers that dislike unknown requests.
 
 ### Environment variables
 
 | Variable | Purpose |
 |----------|---------|
 | `TRANSFER_USERNAME` / `TRANSFER_PASSWORD` | global fallback credentials for endpoints left without any |
-| `${VAR}` inside config values | per-host secret expansion from shell env (see above) |
+| `${VAR}` inside config values | per-host secret expansion from shell env |
 | `TRANSFER_CONFIG` | override the config file location |
 | `TRANSFER_PROXY` | global proxy fallback (lowest priority) |
 | `TRANSFER_STATE_PATH` | override the state ledger location ([Resume & integrity](#resume--integrity)) |
 
-Full precedence chains — credentials: **inline URI > matching config block > env fallback > OS user** (ssh only); proxies: **config-block Proxy > `-x` > `$TRANSFER_PROXY`**. Passwords are never logged at any stage. Default ssh key lookup is platform-aware (`~/.ssh/id_rsa`; `%USERPROFILE%\.ssh\id_rsa` on Windows).
+Precedence chains — credentials: **inline URI > matching config block > env fallback > OS user** (ssh only); proxies: **config-block Proxy > `-x` > `$TRANSFER_PROXY`**. Passwords are never logged. Default ssh key lookup is platform-aware (`~/.ssh/id_rsa`; `%USERPROFILE%\.ssh\id_rsa` on Windows).
 
 ## Command-line options
 
@@ -239,7 +233,7 @@ transfer <source> [<target>]          # positional form (see Concepts)
 
 ## Examples
 
-All examples use the host aliases from [credentials](#config-file-sshconfig-style); swap in your own tokens or explicit URIs as needed. Placeholders below are documentation-only addresses (RFC-reserved ranges and `.example.com`).
+All examples use the host aliases from [credentials](#where-the-config-file-lives); swap in your own tokens or explicit URIs as needed. Placeholders below are documentation-only addresses (RFC-reserved ranges and `.example.com`).
 
 ### Local copy
 
@@ -328,11 +322,12 @@ transfer -d -i sftp://workbox/dumps/ -o /var/backups  # executes daily at 12:30;
 
 sftp downloads self-heal across network drops: reconnect with exponential backoff, seek to the consumed offset and continue; progress never rewinds; keepalive probes every 15 s prevent idle disconnects. SSH's per-packet integrity turns wire errors into hard errors rather than silent corruption. Uploads fail fast on transport death — rerun the command and resume/verification take it from there. A run in which any file failed keeps its ledger for the next attempt; a clean run removes it.
 
+
 ### Known limitations
 
 - The process exits 0 even when individual files fail (failures are logged as warnings). Until exit-code aggregation lands, drive automation from logs/ledger presence rather than exit status alone.
 - Files ≥10 MiB are checksummed by head+tail chunks; corruption strictly in the middle is not detected. Chunk-level digests are planned on top of the ledger schema (versioned for this).
-- A silently half-open TCP connection (peer vanishes without RST) is now detected by the keepalive probe and the transport torn down (default ~45 s: 15 s × 3 failures; tunable per host, see [keepalive tuning](#keepalive-tuning-per-host-openssh-names)). What remains on the roadmap is per-request deadlines inside the sftp layer, which would bound every individual operation rather than relying on probe cadence.
+- A silently half-open TCP connection (peer vanishes without RST) is now detected by the keepalive probe and the transport torn down (default ~45 s: 15 s × 3 failures; tunable per host, see [keepalive tuning](#keepalive)). What remains on the roadmap is per-request deadlines inside the sftp layer, which would bound every individual operation rather than relying on probe cadence.
 - FTP shares one control connection across workers — use `-n 1` with FTP endpoints; local/sftp/http scale freely.
 - Concurrent processes sharing a ledger do not merge (last writer wins). Give each task its own directory, or set `TRANSFER_STATE_PATH` per process.
 

@@ -59,156 +59,151 @@ go build -o transfer .
 | Scheme | 写法 | 默认值与说明 |
 |--------|------|--------------|
 | *（本地）* | `./相对路径` 或 `C:\Windows\路径` | 裸路径按各平台规则自动转换为 file URI |
-| `ssh`、`sftp` | `ssh://[user[:password]@]host[:port]/远程路径` | 端口默认 22；认证建议走[配置文件](#配置文件sshconfig-风格)或密钥而非内联密码；`sftp://` 是 `ssh://` 的别名；所有来源都未给出用户名时回退为当前 OS 账户名 |
+| `ssh`、`sftp` | `ssh://[user[:password]@]host[:port]/远程路径` | 端口默认 22；认证建议走[配置文件](#配置文件放在哪)或密钥而非内联密码；`sftp://` 是 `ssh://` 的别名；所有来源都未给出用户名时回退为当前 OS 账户名 |
 | `ftp` | `ftp://[user[:password]@]host[:port]/目录` | 端口默认 21；LIST 与 MLSD 风格服务器均兼容 |
 | `http`、`https` | `https://host:端口/路径` | 只读：任意静态服务器都可作为单文件源；目录列举仅支持与配对传输服务协议（见[示例](#配对-http-服务模式)） |
 | `s3` | `s3://profile[/key前缀]` | `profile` 选择 AWS 配置档——所需的确切文件布局见 [S3 一节](#s3--minio-兼容存储)；不带 `://` 的裸写法 `s3` 会被当作本地路径而非 scheme |
 
 ## 凭证与代理
 
-请先读本节再看示例：本节定义的别名（`workbox`、`backup`…）就是后面每条示例命令使用的东西。URI 里内联 `user:password` 依然处处可用（向后兼容），但有两个代价：特殊字符必须 percent-编码（`@ : / # ?`），且密码会经由进程列表被同机任何用户看到。配置文件把这两个问题都消掉——配置好之后，URI 只负责描述"在哪里"。
+配置文件在一个地方承担三种职责：每台主机的**凭证**、**连接调优**（代理、keepalive）、以及**具名端点**（协议+默认路径，让 `transfer -i lab -o store` 成为可能）。一个文件、每台主机一个块、每条指令只解释一次——下文全部引用同一份规范示例，不再重复贴片段。
 
-### 配置文件（ssh/config 风格）
 
-工具按以下顺序查找凭证配置——**取第一个存在的文件**；此文件永远只读，绝不在任何位置创建或改写：
+### 配置文件放在哪
+
+查找顺序，取第一个存在的文件——工具永远只读它，绝不在任何位置创建或改写：
 
 1. `--config/-c <路径>` ——显式指定；必须存在，写错路径直接报错而非静默忽略
 2. `$TRANSFER_CONFIG` 环境变量（支持 `~` 展开）
 3. 当前工作目录下的 `./transfer.conf`（适合按项目覆盖）
 4. 系统配置目录：macOS `~/Library/Application Support/transfer/config`、Linux `~/.config/transfer/config`、Windows `%AppData%\transfer\config`
-5. OpenSSH 自身的 `~/.ssh/config` ——**仅作末位兜底**，采用下文所述的宽容解析模式
+5. OpenSSH 自身的 `~/.ssh/config` ——**仅作末位兜底**，采用宽容解析（未知指令跳过、`ProxyJump` 映射、遇 `Match` 截断；专用文件保持严格、typo 致命）
 
-第 5 项意味着你为 ssh 已有的别名在这里零复制可用：当前四级都无匹配时，`sftp://ss/...` 中的 `ss` 会经由既有 OpenSSH 配置解析。该文件是为用户面向 OpenSSH 而写的，因此**唯独它享受宽容待遇**——无法识别的指令跳过（`--debug` 下可见日志）而非让整个工具失败；`Host`、`HostName`、`User`、`Port`、`IdentityFile` 照常映射；单跳写法 `ProxyJump <主机>[:端口]` 会转换为等价的按主机 `Proxy ssh://<主机>`。多跳链式 ProxyJump 会被报告并忽略（绝不猜其中任何一条腿）；解析在首个 `Match` 行处停止，条件段配置永远不会泄漏到其他主机头上。你自己的 transfer 专用文件保持严格语义：未知指令依旧是致命的 typo 防线。
-
-创建一次即可，例如：
+创建一次即可：
 
 ```bash
 mkdir -p ~/.config/transfer && ${EDITOR:-vi} ~/.config/transfer/config
 ```
 
-格式为 ssh/config 块结构；整行注释以 `#` 开头，" #"（空格加井号）开启行内注释——因此密码中含 `#` 是安全的：
+### 一个文件看懂全部设计
+
+每条指令各出现一次；后文小节只引用这份文件。注释约定：整行注释以 `#` 开头，`" #"`（空格加井号）开启行内注释——密码含 `#` 是安全的，只要前面没有空格。
 
 ```ssh-config
-Host backup bastion-1               # 一个块可以挂多个别名 token
-    HostName   192.0.2.10           # 别名背后的真实地址（见匹配规则）
-    Port       21                   # 仅在 URI 未写端口时补全
-    User       ftpuser
-    Password   ${FTP_PW}            # ${VAR} / ${VAR:-默认值}，从 shell 环境展开
+Host workbox                        # URI 用法：sftp://workbox/... 自动继承用户/密钥/调优
+    HostName          w.example.com
+    User              deploy
+    IdentityFile      ~/.ssh/id_work        # 按主机私钥（支持 ~）；与 -r 同时存在时以此为准
+    ServerAliveInterval 30          # 每30秒探测（默认15；0=关闭探测）
+    ServerAliveCountMax   5         # 连续5次失败后拆链（默认3）
+    # Proxy           ssh://jump.example.com   # 取消注释即让该主机走跳板
 
-Host workbox                        # ← 下文所有示例使用的别名
-    HostName   w.example.com
-    User       deploy
-    IdentityFile ~/.ssh/id_work     # ssh/sftp 私钥（支持 ~）
-    # Proxy      ssh://jump.example.com    # 可选：让该主机的连接经跳板代理（见"代理"小节）
+Host backup bastion-1               # 一块多别名；ftp 凭证
+    HostName          192.0.2.10
+    Port              21            # 仅在 URI 未写端口时补全
+    User              ftpuser
+    Password          ${FTP_PW}     # ${VAR} / ${VAR:-默认值}，从 shell 环境展开
+
+Host lab                            # 具名端点：可直接 transfer -i lab
+    Protocol          ssh           # ssh|sftp|ftp|http|https|s3|file（缺省ssh）
+    HostName          lab.example.org
+    User              deploy
+    IdentityFile      ~/.ssh/id_lab
+    BasePath          /data/dumps   # 默认路径；lab:/run21 在其后拼接
+
+Host store                          # 具名端点：可直接 transfer -o store
+    Protocol          ftp
+    HostName          files.example.net
+    Port              2121
+    User              svc
+    Password          ${STORE_PW}
+    BasePath          /srv/uploads
+
+Host nat-files                      # 经本地 SOCKS 入口到达的主机
+    HostName          198.51.100.7
+    User              svc
+    Password          ${NAT_PW:-default-pw}
+    Proxy             socks5://127.0.0.1:1080
 ```
 
-### 最小完整示例
+### 指令总表
 
-三样东西同屏对照、同一个主机 token——这就是全部用法：
+| 指令 | 作用 |
+|------|------|
+| `Host` tokens | 开启一个块；与 URI host 精确匹配（大小写不敏感），**首块生效**，从不支持通配符 |
+| `HostName` | 别名背后的真实地址；IP 字面量 URI 永不被改写 |
+| `Port` | 默认端口，仅在 URI 省略时补全 |
+| `User` / `Password` | 凭证；值支持 `${VAR}`；绝不进日志 |
+| `IdentityFile` | 该主机的 ssh 私钥（`~` 展开）；优先于 `-r` |
+| `Proxy` | 按端点的代理 URI——可用 scheme 取决于端点类型（见[代理](#代理)） |
+| `ProxyJump` | OpenSSH 单跳写法，**仅** `~/.ssh/config` 中认可（映射为 `Proxy ssh://host`） |
+| `ServerAliveInterval` / `ServerAliveCountMax` | keepalive 探测秒数 / 连败拆链次数（默认 15 / 3；`Interval 0` 关闭） |
+| `Protocol` + `BasePath` | 把别名升级为完整具名端点（见[用法](#用法端点形态)） |
 
-```ssh-config
-# 1) ~/.config/transfer/config（或 ./transfer.conf；查找顺序见上）
-Host workbox
-    User     deploy
-    Password ${WORKBOX_PW}          # 值来自环境变量，配置里永远不放真实密码
-```
-
-```bash
-# 2) 在 shell 中导出密钥（由 rc 文件或你惯用的密管工具加载）
-export WORKBOX_PW='…'
-```
-
-```bash
-# 3) 执行传输——命令行上没有任何密码；"workbox"命中上面的块
-transfer -i report.pdf -o sftp://workbox/data/reports/
-```
-
-### 具名端点（跨协议一行式传输）
-
-Host 块可以描述一个**完整端点**——协议加默认路径——于是传输两端都能用名字引用：
-
-```ssh-config
-Host lab
-    Protocol     ssh             # ssh|sftp|ftp|http|https|s3|file（缺省ssh）
-    HostName     lab.example.org
-    User         deploy
-    IdentityFile ~/.ssh/id_lab
-    BasePath     /data/dumps     # 该端点的默认落点路径
-
-Host store
-    Protocol     ftp
-    HostName     files.example.net
-    Port         2121
-    User         svc
-    Password     ${STORE_PW}
-    BasePath     /srv/uploads
-```
-
-```bash
-transfer -i lab -o store                 # /data/dumps  →  /srv/uploads
-transfer -i lab:/run21 -o store:/2026    # 追加拼接：/data/dumps/run21 → /srv/uploads/2026
-transfer -i lab -o ./local-backup        # 具名端点与普通本地路径随意混用
-```
-
-形态规则——设计目标是让 typo 永远不可能静默写错地方：
-
-- `alias:/abs/path` 必须是已配置别名；未知名字直接硬报错（绝不回落成本地路径）。
-- 裸 `alias` 命中配置块则按端点解析，未命中保持原有的本地路径语义（完全向后兼容）。每次解析都会播报：`endpoint "lab" resolved via config: ssh://lab.example.org:22/data/dumps`。
-- 单字母前缀（`c:/...`）永远按盘符看待，不进别名通道。
-- `s3` 形态下块的 `HostName` 即 AWS profile 名、`BasePath` 即 key 前缀；凭证/keepalive/代理各指令对具名端点与对 URI 完全同效。
-
-### 主机匹配规则
+### 匹配规则
 
 对源、目标以及代理端点分别独立生效：
 
-- `Host` token 与 **URI 中书写的 host 原文**匹配（因此别名如 `sftp://workbox/…` 在地址解析前即命中）；比较不区分大小写；**首个匹配的块生效**。
-- 逐 token 精确匹配——**不支持任何通配符**：ssh 风格的 `Host *.example.com` / `Host *` 不被支持、永远不会命中。
-- 配置值**只填空缺**——URI 中显式写出的内容始终优先（完全向后兼容）。
-- URI host 不是 IP 字面量且块内定义了 `HostName` 时，地址解析为它——于是 `-o ssh://workbox/data` 与 ssh 别名行为一致；IP 字面量永不被改写。
-- `ssh://` 端点在所有来源都未给出用户名时，最后兜底使用当前 OS 账户名（这就是有时裸写 `ssh://host/...` "莫名能用"的原因）。
+- `Host` token 与 **URI 中书写的 host 原文**匹配（别名在地址解析前即命中）；大小写不敏感；首块生效。
+- 逐 token 精确匹配——**不支持任何通配符**：`Host *.example.com` / `Host *` 永远不命中。
+- 配置值**只填空缺**——URI 里显式写出的内容始终优先。
+- 非 IP 的 host 经 `HostName` 解析，`ssh://workbox/data` 与 ssh 别名行为一致。
+- `ssh://` 端点所有来源都没有用户名时，兜底为当前 OS 账户（裸写 `ssh://host/...` 有时"莫名能用"即因于此）。
+- `${VAR}` 仅从 shell 环境展开（无 include/source 机制；名字形如 `[A-Za-z_][A-Za-z0-9_]*`）；未设置且无默认值会按名字告警并置空——加 `--debug` 看诸如 `host workbox: password filled from config (value hidden)` 的日志行即可确认块确实命中。
 
-### ${VAR} 变量展开
+### 用法：端点形态
 
-配置值支持 `${NAME}` 与 `${NAME:-默认值}`，**只从 shell 环境变量展开**——配置文件内没有 include/source 机制；变量名须形如 `[A-Za-z_][A-Za-z0-9_]*`。引用了未设置且无默认值的变量时会产生日志告警（只报名字、绝不打印值），该字段置空。排查认证问题时加 `--debug`，观察诸如 `host workbox: password filled from config (value hidden)` 的日志行即可确认块确实命中。
+**URI 形态**——任何块都可支撑一条 URI：块供凭证/调优，URI 供路径：
 
-### Keepalive 调节（按主机，OpenSSH 同名指令）
-
-ssh/sftp 连接默认每 **15 秒**发送一次 `keepalive@openssh.com` 探测；**连续 3 次**失败即拆掉该传输层——死连接随即进入既有恢复轨道（读侧重拨续传；写侧快速失败落入账本）。按主机用 OpenSSH 同名指令调节，专用文件与 `~/.ssh/config` 均被认可：
-
-```ssh-config
-Host somebox
-    ServerAliveInterval   30    # 每30秒探测；0 = 完全关闭探测
-    ServerAliveCountMax   5     # 连续5次失败后拆链
+```bash
+transfer -i report.pdf -o sftp://workbox/data/reports/      # 用户+密钥来自上面的 workbox 块
+transfer -i export.csv -o ftp://backup/uploads/             # 用户/密码/端口来自 backup 块
 ```
+
+带环境注入密钥的完整三步——直接用上面的 `store` 块：
+
+```bash
+export STORE_PW='…'                          # 秘密只活在环境变量里
+transfer -i export.csv -o store:/2026        # → files.example.net:2121，落在 /srv/uploads/2026
+```
+
+**具名端点形态**——带 `Protocol`/`BasePath` 的块（上面的 lab、store）可直接用裸名字，路径可选拼接：
+
+```bash
+transfer -i lab -o store                 # /data/dumps  →  /srv/uploads
+transfer -i lab:/run21 -o store:/2026    # 双侧 BasePath 各自延伸
+transfer -i lab -o ./local-backup        # 具名端点与普通本地路径随意混用
+```
+
+形态规则——让 typo 永远不可能静默写错地方：`alias:/abs/path` 必须是已配置别名（未知名字硬报错，绝不回落本地）；裸 `alias` 命中块按端点、未命中保持本地路径语义；单字母前缀（`c:/...`）永远是盘符；每次解析都会播报（`endpoint "lab" resolved via config: ssh://lab.example.org:22/data/dumps`）。`s3` 形态下 `HostName` 即 AWS profile、`BasePath` 即 key 前缀。
+
 
 ### 代理
 
-一个端点实际使用的代理按以下优先级解析，高者生效：
+一个端点实际使用的代理按优先级解析：**配置块 `Proxy` 指令**（按主机，如上面的 nat-files 块）→ **`--proxy/-x`**（当次运行）→ **`$TRANSFER_PROXY`**（全局兜底）。三处皆无 → 直连。无论来源，跳板/代理端点自身享受同一套凭证补全：`-x ssh://jump.example.com` 可由它自己的块或 `TRANSFER_USERNAME/PASSWORD` 补齐。非法代理 URI 快速失败且绝不回显 URI 原文。
 
-1. 匹配配置块的 `Proxy` 指令——按主机指定，例如在 `Host nat-files` 下写 `Proxy socks5://127.0.0.1:1080`
-2. `--proxy/-x <uri>` ——作用于本次运行涉及的端点
-3. `$TRANSFER_PROXY` 环境变量——全局兜底
-
-三处都没有 → 直连，与引入代理能力之前的行为完全一致。无论来源是哪一个，跳板/代理端点自身都会享受同一套凭证补全：裸写 `-x ssh://jump.example.com` 也能通过它自己的 Host 块或 `TRANSFER_USERNAME/PASSWORD` 补齐全部认证信息，argv 中始终无秘密。格式非法的代理 URI 快速失败，且错误信息绝不回显 URI 原文（其中可能内嵌密码）。
-
-各端点可接受的 scheme——为一种类型配置的代理**不会**悄悄套用到另一种类型上（对 HTTP 源使用 `-x ssh://…` 是配置错误而非回退直连）：
+可用 scheme 取决于端点类型——一种类型的代理绝不会悄悄套用到另一种（对 HTTP 源用 `-x ssh://…` 是错误而非回退）：
 
 | 端点 | 可接受代理 scheme | 行为 |
 |------|-------------------|------|
-| ssh / sftp | `ssh://`、`socks5://` | 经由第二条 SSH 会话在跳板上拨号；其余 scheme 显式拒绝 |
+| ssh / sftp | `ssh://`、`socks5://` | 经第二条 SSH 会话在跳板上拨号；其余 scheme 显式拒绝 |
 | http(s) 源/目标、S3 | `http://`、`https://`（运行库支持时也可 SOCKS） | 经标准 HTTP transport 应用 |
+
+### Keepalive
+
+ssh/sftp 连接默认每 **15 秒**发送 `keepalive@openssh.com` 探测；**连续 3 次**失败即拆掉该传输——死连接随即进入既有恢复轨道（读侧重拨续传、写侧快速失败落入账本）。按主机用规范文件里展示的 `ServerAlive*` 两条指令调节；`Interval 0` 可为不接受未知全局请求的服务器关闭探测。
 
 ### 环境变量
 
 | 变量 | 用途 |
 |------|------|
 | `TRANSFER_USERNAME` / `TRANSFER_PASSWORD` | 所有来源都未给出凭证的端点之全局兜底 |
-| `${VAR}`（配置值内） | 按主机展开 shell 环境中的秘密（见上节） |
+| `${VAR}`（配置值内） | 按主机展开 shell 环境中的秘密 |
 | `TRANSFER_CONFIG` | 覆盖配置文件查找位置 |
-| `TRANSFER_PROXY` | 代理的全局兜底（最低优先级） |
+| `TRANSFER_PROXY` | 代理全局兜底（最低优先级） |
 | `TRANSFER_STATE_PATH` | 覆盖状态账本位置（见[续传与完整性](#续传与完整性)） |
 
-两条完整优先级链——凭证：**内联 URI > 匹配配置块 > 环境变量兜底 > OS 用户**（仅 ssh）；代理：**配置块 Proxy > `-x` > `$TRANSFER_PROXY`**。密码在任何阶段都不进日志。ssh 私钥默认查找是平台感知的（`~/.ssh/id_rsa`；Windows 为 `%USERPROFILE%\.ssh\id_rsa`）。
+优先级链——凭证：**内联 URI > 匹配配置块 > 环境变量兜底 > OS 用户**（仅 ssh）；代理：**配置块 Proxy > `-x` > `$TRANSFER_PROXY`**。密码任何阶段不进日志。ssh 私钥默认查找是平台感知的（`~/.ssh/id_rsa`；Windows 为 `%USERPROFILE%\.ssh\id_rsa`）。
 
 ## 命令行选项
 
@@ -239,7 +234,7 @@ transfer <source> [<target>]          # 位置参数形式（见"概念"一节�
 
 ## 示例
 
-以下示例全部使用[配置文件](#配置文件sshconfig-风格)一节定义的别名；按需替换为你自己的 token 或显式 URI。文中占位地址均为文档专用（RFC 保留网段与 `.example.com`）。
+以下示例全部使用[配置文件](#配置文件放在哪)一节定义的别名；按需替换为你自己的 token 或显式 URI。文中占位地址均为文档专用（RFC 保留网段与 `.example.com`）。
 
 ### 本机复制
 
@@ -328,11 +323,12 @@ transfer -d -i sftp://workbox/dumps/ -o /var/backups   # 每日 12:30 执行；�
 
 sftp 下载可跨断网自愈：指数退避重连、Seek 回已消费偏移继续读；进度永不回退；每 15 秒的 keepalive 探测阻断空闲断连。SSH 逐包完整性校验把线路错误变成硬错误而非静默损坏。上传方向在传输层死亡时快速失败——重新执行命令即可，续传/验证机制会接手。任何文件失败的运行都会保留账本供下一轮使用；干净收敛的一轮则将其移除。
 
+
 ### 已知限制
 
 - 即使个别文件失败进程仍以退出码 0 结束（失败以 warning 形式记录）。在退出码聚合落地之前，自动化请以日志/账本存在性为准而不要只看退出状态。
 - ≥10 MiB 的文件仅按头部+尾部块校验；严格位于文件中部的损坏无法被发现。分块摘要已规划在账本 schema 之上（版本字段即为此预留）。
-- 静默半开 TCP 连接（对端消失且无 RST）现由 keepalive 探测识别并主动拆链（默认 ~45 秒判死：15s × 3 次连败；可按主机调节，见 [Keepalive 调节](#keepalive-调节按主机openssh-同名指令)）。仍在路线图上的是 sftp 层的按请求截止时间——让每个操作自身有界，而非仅依赖探测节奏。
+- 静默半开 TCP 连接（对端消失且无 RST）现由 keepalive 探测识别并主动拆链（默认 ~45 秒判死：15s × 3 次连败；可按主机调节，见 [Keepalive 调节](#keepalive)）。仍在路线图上的是 sftp 层的按请求截止时间——让每个操作自身有界，而非仅依赖探测节奏。
 - FTP 在多个 worker 间共享单条控制连接——FTP 端点请使用 `-n 1`；本地/sftp/http 可自由并行。
 - 多进程并发写同一账本不合并（后写覆盖先写）。请给每个任务独立目录，或按进程设置 `TRANSFER_STATE_PATH`。
 
