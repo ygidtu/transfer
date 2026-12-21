@@ -1,258 +1,304 @@
 # transfer
 
-Personal tool used for transfer files between servers.
+[![CI](https://github.com/ygidtu/transfer/actions/workflows/ci.yml/badge.svg)](https://github.com/ygidtu/transfer/actions/workflows/ci.yml)
 
----
+English | [简体中文](README.zh-CN.md)
 
-## 0. Resume & state ledger
-
-Transfer keeps a per-file ledger so repeated runs can skip completed work and interrupted
-transfers resume from verified offsets instead of guessing. The ledger is always placed next
-to the local side of the transfer — it never writes to your home directory or any hidden default:
-
-- Download (local target): `<target dir>/state.json`
-- Upload (remote target, local source): `<source dir>/state.json`
-- Neither side local: no ledger; transfers fall back to the legacy behavior with a warning.
-- `TRANSFER_STATE_PATH` env var overrides everything (tests / special deployments).
-
-Notes:
-
-- The filename `state.json` is reserved: it is always excluded from directory listings, so a
-  stale ledger left in a synced folder will never be transferred as data. Avoid keeping real
-  data files named `state.json` in folders you sync with this tool.
-- Schema is versioned (`version` field). An unrecognized/corrupt state file degrades to a
-  fresh ledger (with a warning) — transfers are never blocked by state problems.
-- A run records a `done` entry (source size+mtime signature, target size) for each finished file;
-  the next run skips files whose signature still matches — without re-reading anything.
-- Before resuming an interrupted file the tool reads the first 8KB of both sides and appends only
-  if the heads match: a stale/foreign target is detected and rewritten instead of corrupted.
-- Lifecycle: when a whole run finishes with zero failures the ledger file is deleted automatically —
-  no leftovers in your folders. It survives an interrupted or partially failed run, exactly when
-  the next attempt benefits from it; plain size-based resume also keeps working without any ledger.
-- Legacy behavior is preserved: when no ledger entry exists, an interrupted partial file is
-  resumed by size as before (with a warning), so upgrading does not change existing workflows.
-
-Known limitation: for files >10MB the checksum covers only head+tail (`capacity/2` bytes each);
-chunk-level parallel resume with per-chunk digests is on the roadmap and layers onto this ledger.
-
----
-
-## 1. Installation
-
-### 1.1 pre-build binary
-
-Please download the pre-build binary from [releases page](https://github.com/ygidtu/transfer/releases) according to your system and cpu platform
-
-### 1.2 compile from source
-
-1. first, please install golang (v1.26+ as pinned in `go.mod`) according the [official instructions](https://go.dev/doc/install)
-   - 国内用户则可从[study golang](https://studygolang.com/dl)下载并按照安装说明安装 
-2. second, for users have trouble with download golang packages, please set up GOPROXY following [tutorial](https://goproxy.io/)
-3. compile the binary executable by the following code:
-   ```bash
-   # pull source code from this repo
-   git pull git@github.com:ygidtu/transfer.git && cd transfer
-   
-   # build the binary names transfer 
-   go build -o transfer . 
-   
-   # execute transfer to check the help information
-   ./transfer --help
-   ```
-   
-   > or using my build.py script, which only requires python3 to execute
-   ```bash
-   ./build.py --help             # for help information
-   
-   ./build.py                    # build binary for your OS and architecture
-   ./build.py -p linux -a amd64  # build binary for specific OS and architecture
-   ./build.py --all              # build binaries for all supported platforms and architectures              
-   ```
-   
----
-
-## 2. Usage
-
-### 2.1 Help message
+Reliable file transfers between machines over **SFTP/SCP, FTP, HTTP(S) and S3** — one binary, one command line, with verified resume after interruptions.
 
 ```bash
-SYNOPSIS:
-    transfer [--bucket|-b <string>] [--config|-c <string>] [--daemon|-d]
-             [--debug] [--help|-h] [--input|-i <string>] [--n-jobs|-n <int>]
-             [--output|-o <string>] [--proxy|-x <string>] [--rsa|-r <string>]
-             [--scp] [--server|-s <string>] [--skip] [--version|-v] [<args>]
-
-OPTIONS:
-    --bucket|-b <string>    the bucket name of aws s3, use first bucket as default in buckets lis (default: "")
-
-    --config|-c <string>    path to an ssh/config-style credentials file (username/password/port/identity per host);
-                            searched also via TRANSFER_CONFIG env and ./transfer.conf when omitted (default: "")
-
-    --daemon|-d             run transfer in daemon mode (default: false)
-
-    --debug                 show more info (default: false)
-
-    --help|-h               show help information (default: false)
-
-    --input|-i <string>     the source file path;
-                            the remote path should be [http|ftp|ssh|s3]://user:password@ip:port/path (default: "")
-
-    --n-jobs|-n <int>       number of threads to use (default: 1)
-
-    --output|-o <string>    the target file path;
-                            the remote path should be [http|ftp|ssh|s3]://user:password@ip:port/path (default: "")
-
-    --proxy|-x <string>     the proxy to use [http, socks5 or ssh://user:passwd@host:port]; 
-                            the http support http/socks5 proxy
-                            the ssh support socks5 and ssh proxy
-                            the aws s3 support http proxy (default: "")
-
-    --rsa|-r <string>       path to private key file (default ~/.ssh/id_rsa; a config IdentityFile takes precedence when this flag is not set) (default: "")
-
-    --scp                   transfer through scp instead of sftp (default: false)
-
-    --server|-s <string>    the server host url and port (default: "")
-
-    --skip                  skip hidden file (default: false)
-
-    --version|-v            show version information (default: false)
+transfer -i report.pdf          ssh://workbox/data/reports        # push to a server (host from config)
+transfer -i sftp://workbox/dump ./backups                         # pull from a server (same alias works both ways)
+transfer -i release.iso         https://mirror.example.com/pub/big -o downloads/   # fetch any static HTTP source
+transfer -i logs/               "s3://staging/backups"            # upload to S3-compatible storage
 ```
 
-### 2.2 command line usage
+Every command above is runnable as-is once [credentials](#credentials-and-proxies) are set up — no passwords ever appear on the command line. (`backup` in later examples refers to an FTP-style host block; use an alias whose block matches the protocol you're using.)
+
+## Why transfer
+
+Ordinary copy commands fail in the ways that matter for real transfers: a dropped SSH connection at 95% restarts the whole file; passwords end up percent-encoded in URIs and visible in `ps`; every protocol has its own tool with its own flags. transfer addresses all three:
+
+- **One syntax for many protocols.** `-i`/`-o` accept local paths or remote URIs, so push, pull and local copy share the same command shape ([URI formats](#uri-formats)).
+- **Verified resume, not optimistic append.** An interrupted file resumes only after both sides' first bytes verify equal; a stale or foreign target is detected and rewritten instead of corrupted. A per-run state ledger lets repeat runs skip completed files without reading them at all.
+- **Self-healing transfers.** sftp downloads reconnect and continue from the consumed offset when the network drops mid-stream ([details](#failure-behavior--limitations)).
+- **Secrets stay out of argv.** An ssh/config-style configuration file with `${VAR}` expansion keeps passwords off the command line, out of logs and away from the process list ([details](#credentials-and-proxies)).
+- **Operational by default.** Parallel workers (`-n`), daily daemon mode (`-d`), `--debug` decision logging, and cross-platform builds (Linux/macOS/Windows × amd64/arm64) with version stamping baked into every binary.
+
+## Installation
+
+**Pre-built binaries**: download the one matching your platform from the [releases page](https://github.com/ygidtu/transfer/releases). Every build reports its exact source:
+
+```console
+$ transfer --version
+Current version : ...
+Git Commit Hash : ...
+UTC Build Time  : ...
+Golang Version  : ...
+```
+
+**From source** (requires a Go toolchain per [`go.mod`](go.mod)):
 
 ```bash
-# copy file in same machine
-transfer -i test_data/testfile.txt -o test_data1
-
-# push file from local machine to remote with sftp
-transfer -i test_data/testfile.txt -o ssh://user:password@ip/home/zhang
-
-# push file from local machine to remote with ftp
-transfer -i test_data/testfile.txt -o ftp://user:password@ip
-
-# pull file from remote machine to local with ftp
-transfer -o test_data/ -i ftp://user:password@ip
-
-# start remote http server
-transfer --server http://0.0.0.0:8080 -i test_data
-
-# pull file from remote machine with http
-transfer -i http://127.0.0.1:8080/testfile.txt -o test_data2
-
-# push local files to the root directory of first bucket with s3's default profile
-# (use "s3://" — a bare "s3" without :// is currently treated as a local path)
-transfer -i test_data/ -o "s3://"
-
-# push local files to the specific path of first bucket with s3's specific profile
-transfer -i test_data/ -o s3://profile/path
-
-# push local files to the specific path of specific bucket with s3's specific profile
-transfer -i test_data/ -o s3://profile/path --bucket bucket
-
-# pull files from the specific path of specific bucket with s3's specific profile to local
-transfer -i s3://profile/path --bucket bucket -o test_data
-
-# transfer also support neglect th -i and -o, 
-# transfer will take 1st positional argument as source, the last one as target
-transfer test_data s3://profile/path
+git clone git@github.com:ygidtu/transfer.git
+cd transfer
+go build -o transfer .
+./transfer --help
 ```
 
-> Note: transfer only support transfer files between local and aws s3, and the aws s3 credentials required to be properly configured between running transfer
+`build.py` (python3 only) wraps the cross-compilation matrix used for releases: `./build.py` builds natively, `-p linux -a arm64` targets a specific platform, and `--all` produces every supported target with version info stamped via ldflags. Module downloads can be routed through any GOPROXY mirror if needed.
 
-> for linux users, the aws credential located at $HOME/.aws/credentials, and it should be:
-```ini
-[default]
-aws_access_key_id = xxx
-aws_secret_access_key = xxx
-endpoint_url = http://host:port
-region = ap-east-1
+## Concepts: URIs and endpoints
 
-[profile1]
-aws_access_key_id = xxx
-aws_secret_access_key = xxx
-region = ap-east-1
+Each side of a transfer (`-i` source, `-o` target) is either a **local path** or a **remote URI**. Positional form is also accepted — `transfer <source> [<target>]`, first positional = source, last = target; anything between them is ignored, so pass exactly two.
+
+Remote→remote transfers relay through the machine running transfer by design (data flows through its memory/disk); S3 endpoints pair with local only and this is enforced at runtime with an explicit error otherwise.
+
+### URI formats
+
+| Scheme | Syntax | Defaults & notes |
+|--------|--------|------------------|
+| *(local)* | `./relative/path` or `C:\Windows\path` | bare paths are converted to file URIs automatically, per platform rules |
+| `ssh`, `sftp` | `ssh://[user[:password]@]host[:port]/remote/path` | port 22; auth via [credentials](#config-file-sshconfig-style) or keys — prefer those over inline passwords; `sftp://` is an alias of `ssh://`; when nothing supplies a user at all, the OS account name is used as fallback |
+| `ftp` | `ftp://[user[:password]@]host[:port]/dir` | port 21; works with both LIST- and MLSD-style servers |
+| `http`, `https` | `https://host[:port]/path` | read-only: any static server works for single files; directory listings require the paired transfer-server protocol (see [examples](#paired-http-server-mode)) |
+| `s3` | `s3://profile[/key-prefix]` | `profile` selects an AWS profile — see [S3 setup](#s3--minio-compatible-storage) for the exact file layout this expects; bare `s3` without `://` is a local path, not a scheme |
+
+## Credentials and proxies
+
+Read this section before the examples: it defines the host aliases (`workbox`, `backup`, …) that every example command then uses. URIs may carry `user:password` inline — that still works everywhere for backward compatibility, but special characters must be percent-encoded (`@ : / # ?`) and secrets become visible via the process list. The config file removes both problems; after setup, URIs only describe *where*.
+
+### Config file (ssh/config style)
+
+The tool looks for a credentials config in this order — **first existing file wins**, and it only ever reads the file, never creates or writes one anywhere:
+
+1. `--config/-c <path>` — explicit path; must exist, typos are fatal rather than ignored
+2. `$TRANSFER_CONFIG` environment variable (`~` expanded)
+3. `./transfer.conf` in the working directory (handy for per-project overrides)
+4. OS config dir: macOS `~/Library/Application Support/transfer/config`, Linux `~/.config/transfer/config`, Windows `%AppData%\transfer\config`
+5. OpenSSH's own `~/.ssh/config` — **last-resort fallback only**, parsed in a tolerant mode described below
+
+The last entry means an alias that already exists for ssh keeps working here with zero duplication: after nothing else matched, `sftp://ss/...` resolves `ss` through your existing OpenSSH configuration. Because that file is written for OpenSSH rather than this tool, it alone gets lenient treatment — unknown directives are skipped (logged under `--debug`) instead of failing the run; `Host`, `HostName`, `User`, `Port` and `IdentityFile` map as usual, and a single-hop `ProxyJump <host>[:port]` becomes the equivalent per-host `Proxy ssh://<host>` entry. Multi-hop ProxyJump chains are reported and ignored (no leg is guessed), and parsing stops at the first `Match` line so conditional sections can never leak settings onto other hosts. Your dedicated transfer files keep strict semantics: an unknown directive there remains a fatal typo check.
+
+Create it once, e.g.:
+
+```bash
+mkdir -p ~/.config/transfer && ${EDITOR:-vi} ~/.config/transfer/config
 ```
 
-> **region is required by AWS SDK for Go v2**    
-> more information please check the [official documents](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-files.html)
-
----
-
-## 3. Credentials & host configuration (recommended)
-
-Embedding `user:password@host` in URIs has two problems: passwords containing special
-characters (`@ : / # ?`) must be percent-encoded to parse at all, and they leak into the
-process list (`ps`). The config file keeps credentials out of the command line entirely.
-
-### 3.1 Config file (ssh/config style)
-
-Search order — first existing file wins:
-
-1. path given by `--config` / `-c` (must exist; typos are fatal, not ignored)
-2. `$TRANSFER_CONFIG` environment variable (`~` is expanded)
-3. `./transfer.conf` in the current directory
-4. OS config dir: macOS `~/Library/Application Support/transfer/config`, Linux `~/.config/transfer/config`
-
-The tool only ever *reads* this file — it never creates it anywhere.
+Format — ssh/config blocks; a full-line comment starts with `#`, and `" #"` (space before hash) starts an inline comment so passwords containing `#` stay safe:
 
 ```ssh-config
-# full-line comments start with #; a " #" (space before hash) starts an inline comment,
-# so passwords containing '#' are safe as long as no space precedes it
-
-Host backup bastion-1            # one or more alias/host tokens per block
-    HostName   10.0.0.5          # optional real address; see matching rules below
-    Port       21                # filled in when the URI has no port
+Host backup bastion-1               # one block may serve several alias tokens
+    HostName   192.0.2.10           # real address behind the aliases (see matching rules)
+    Port       21                   # used only when the URI omits a port
     User       ftpuser
-    Password   ${FTP_PW}         # ${VAR} and ${VAR:-fallback} are expanded from env
+    Password   ${FTP_PW}            # ${VAR} / ${VAR:-fallback}, expanded from shell env
 
-Host workbox
-    User            deploy
-    IdentityFile    ~/.ssh/id_work     # sftp private key (~ supported)
+Host workbox                        # ← the alias every example below uses
+    HostName   w.example.com
+    User       deploy
+    IdentityFile ~/.ssh/id_work     # per-host key for ssh/sftp (~ supported)
+    # Proxy      ssh://jump.example.com    # optional: route this host through a jump proxy (see Proxies)
 ```
 
-Matching & precedence rules (per endpoint, applied independently to source/target/proxy):
+### Minimal end-to-end example
 
-- A `Host` token matches the URI's host case-insensitively; first matching block wins.
-- Values **fill gaps only** — anything explicitly written in the URI always wins (full backward compatibility).
-- If the URI host is not an IP literal and the block defines `HostName`, the address is resolved to it — so `-o ssh://workbox/data` works like ssh aliases do. IP literals are never rewritten.
+Three artifacts, same screen, one host token — this is the whole workflow:
 
-### 3.2 Environment variables
+```ssh-config
+# 1) ~/.config/transfer/config (or ./transfer.conf; discovery order above)
+Host workbox
+    User     deploy
+    Password ${WORKBOX_PW}          # value comes from the environment, never lives here
+```
+
+```bash
+# 2) export the secret in your shell (loaded by any rc file / secret manager you like)
+export WORKBOX_PW='…'
+```
+
+```bash
+# 3) run transfer — no password anywhere on the command line; "workbox" matches the block above
+transfer -i report.pdf -o sftp://workbox/data/reports/
+```
+
+### Host matching rules
+
+Applied independently to the source, the target and any proxy endpoint:
+
+- A `Host` token matches the **URI host as written** (so an alias like `sftp://workbox/…` matches before any address resolution); comparison is case-insensitive; **the first matching block wins**.
+- Matching is exact per token — there are **no wildcard patterns**: ssh-style `Host *.example.com` / `Host *` blocks are not supported and will never match.
+- Config values **fill gaps only** — anything explicit in the URI always takes precedence (full backward compatibility).
+- If the URI host is not an IP literal and the block defines `HostName`, the address resolves to it, so `-o ssh://workbox/data` behaves like an ssh alias; IP literals are never rewritten.
+- For `ssh://` endpoints with no user from any source, the current OS account name is used as last resort (that's why a bare `ssh://host/...` can sometimes "just work").
+
+### `${VAR}` expansion
+
+Values support `${NAME}` and `${NAME:-default}`, expanded **from shell environment variables only** — there is no include/source mechanism inside the config, and names must look like `[A-Za-z_][A-Za-z0-9_]*`. A referenced variable that is unset and has no default produces a log warning naming the variable (never its value) and yields an empty field — when debugging auth failures, run with `--debug` and look for lines such as `host workbox: password filled from config (value hidden)` to confirm a block was actually matched.
+
+### Proxies
+
+The proxy used for an endpoint is resolved, highest priority first:
+
+1. `Proxy` directive of the matching config block — per-host, e.g. under `Host nat-files`: `Proxy socks5://127.0.0.1:1080`
+2. `--proxy/-x <uri>` flag — applies to whichever endpoint this run talks to
+3. `$TRANSFER_PROXY` environment variable — global fallback
+
+Nothing configured → direct connections, exactly as before proxies existed. Whichever source supplies it, the jump/proxy endpoint itself receives the same credential completion: a bare `-x ssh://jump.example.com` can be fully credentialed from its own Host block or `TRANSFER_USERNAME/PASSWORD` without argv ever containing a secret. Malformed proxy URIs fail fast with an error that never echoes the URI text (it may embed a password).
+
+Accepted schemes depend on the endpoint type — a proxy set for one type does **not** silently apply to another (`-x ssh://…` against an HTTP source is a configuration error, not a fallback to direct):
+
+| Endpoint | Accepted proxy schemes | Behavior |
+|----------|------------------------|----------|
+| ssh / sftp | `ssh://`, `socks5://` | the jump host dials through a second SSH session; any other scheme is rejected explicitly |
+| http(s) source/target, S3 | `http://`, `https://` (SOCKS where the runtime supports it) | applied via the standard HTTP transport |
+
+### Environment variables
 
 | Variable | Purpose |
 |----------|---------|
-| `TRANSFER_USERNAME` / `TRANSFER_PASSWORD` | global fallback credentials for endpoints left without any (lowest priority, after URI and config) |
-| `${VAR}` inside config values | per-host secrets that never touch disk or argv |
+| `TRANSFER_USERNAME` / `TRANSFER_PASSWORD` | global fallback credentials for endpoints left without any |
+| `${VAR}` inside config values | per-host secret expansion from shell env (see above) |
 | `TRANSFER_CONFIG` | override the config file location |
-| `TRANSFER_STATE_PATH` | override the resume ledger location (see section 0) |
+| `TRANSFER_PROXY` | global proxy fallback (lowest priority) |
+| `TRANSFER_STATE_PATH` | override the state ledger location ([Resume & integrity](#resume--integrity)) |
 
-Priority chain: **URI inline credentials > matched config block > global env fallback.**
-Passwords are never printed to logs at any stage.
+Full precedence chains — credentials: **inline URI > matching config block > env fallback > OS user** (ssh only); proxies: **config-block Proxy > `-x` > `$TRANSFER_PROXY`**. Passwords are never logged at any stage. Default ssh key lookup is platform-aware (`~/.ssh/id_rsa`; `%USERPROFILE%\.ssh\id_rsa` on Windows).
 
----
+## Command-line options
 
-## 4. Resilience behavior & known limitations
+### Synopsis
 
-### What happens when the network hiccups mid-transfer
+```
+transfer [options] [--input <src>] [--output <dst>]
+transfer <source> [<target>]          # positional form (see Concepts)
+```
 
-- **sftp reads self-heal**: if a download stream breaks, the client reopens the remote file and
-  seeks back to the consumed offset automatically (exponential backoff, ~minutes of retries).
-  The transfer continues transparently — progress does not rewind. Only after sustained failure
-  is the file marked failed; the ledger then makes the next run resume it safely.
-- **SSH keepalive** probes every 15s so NAT/firewalls don't silently drop idle connections
-  during slow phases of large transfers.
-- **Interruption never corrupts**: SSH's per-packet MAC turns wire errors into hard errors, and
-  before any resume the tool verifies the first 8KB of target against source; a stale or foreign
-  file is rewritten from scratch instead of appended-to.
+### Options
 
-### Known limitations (roadmap items)
+| Option | Description |
+|--------|-------------|
+| `-i`, `--input <uri>` | source (required): local path or remote URI — [URI formats](#uri-formats) |
+| `-o`, `--output <uri>` | target for transfers, same forms as input; required unless running in `--server` mode |
+| `-n`, `--n-jobs <int>` | parallel workers per run (default 1; FTP caveat under [limitations](#known-limitations)) |
+| `--skip` | skip hidden entries while enumerating directories |
+| `--scp` | enable concurrent-read/write transfer mode on ssh sessions |
+| `-c`, `--config <path>` | path to the credentials config file (overrides discovery order) |
+| `-r`, `--rsa <path>` | private key for ssh auth; a matching config block's `IdentityFile` always takes precedence over this flag, and without either it defaults to `~/.ssh/id_rsa` |
+| `-x`, `--proxy <uri>` | proxy for this run — scheme support depends on the endpoint type ([Proxies](#proxies)) |
+| `-b`, `--bucket <name>` | S3 bucket override (default: first bucket of the profile) |
+| `-s`, `--server <url>` | serve a directory over transfer's paired HTTP protocol instead of transferring; no output side is involved or required |
+| `-d`, `--daemon` | run once daily at 12:30 local time (a missed slot runs at the next day's), then idle on schedule |
+| `--debug` | per-file decision logging; all levels go to stdout — capture with `> run.log 2>&1` (the progress bar stays on the terminal) |
+| `-v`, `--version` / `-h`, `--help` | build stamp / usage summary |
 
-- Files >10MB are checksummed by head+tail only (`capacity/2` bytes each side); corruption in
-  the middle would not be detected by validation alone. Chunk-level digests are planned on top
-  of the state ledger schema (versioned for this).
-- A *silently* half-open TCP connection (peer vanishes without RST) is only eventually noticed
-  via OS-level retransmission timeouts; fully fixing this needs an sftp implementation with
-  per-request deadlines.
-- Multiple processes writing the same ledger do not merge entries (last writer wins). Give each
-  concurrent task its own target/source directory, or set `TRANSFER_STATE_PATH` per process.
-- Ledger files are deleted automatically after a fully successful run; they only persist when a
-  run was interrupted or had failures — exactly when the next attempt benefits from them.
+## Examples
+
+All examples use the host aliases from [credentials](#config-file-sshconfig-style); swap in your own tokens or explicit URIs as needed. Placeholders below are documentation-only addresses (RFC-reserved ranges and `.example.com`).
+
+### Local copy
+
+```bash
+transfer -i project/ -o backup/project-2026      # recursive copy, hidden files included
+transfer --skip -i project/ -o backup/clean      # ...without dotfiles/dot-directories
+```
+
+### SSH / SFTP (via config aliases)
+
+```bash
+transfer -i report.pdf  -o ssh://workbox/data/reports        # push one file (user+key from the block)
+transfer -i sftp://workbox/dump -o ./backups                 # pull a whole directory tree
+transfer -r ~/.ssh/id_work -i build.tar -o ssh://workbox/incoming   # explicit key — but note IdentityFile in config wins if both set
+```
+
+### FTP
+
+Use the default `-n 1` while an FTP endpoint is involved ([why](#known-limitations)). Credentials via a `ftp` Host block keep passwords off argv:
+
+```bash
+transfer -i export.csv      -o ftp://backup/uploads/         # push (block supplies user/password/port)
+transfer -o ./downloads/    -i ftp://backup/reports          # pull
+```
+
+Legacy inline form, supported for backward compatibility only — avoid where possible since it percent-encodes special characters and leaks into the process list: `ftp://user:pass@example.com:21/path`.
+
+### Paired HTTP server mode
+
+One machine serves a directory over transfer's own protocol; another pulls from it. The serving side needs no output path (`--server` is exempt from `-o`). Any third-party static HTTP server also works as a **read-only** single-file source with the same fetch syntax:
+
+```bash
+transfer --server http://0.0.0.0:8080 -i /srv/share              # on the serving machine
+transfer -i http://w.example.com:8080/file.bin -o ./downloads/   # on the fetching machine
+transfer -i https://mirror.example.com/pub/big.iso -o ./out/     # plain static server, single file only
+```
+
+### S3 / MinIO-compatible storage
+
+Layout this tool expects (verified against aws-sdk-go-v2 behavior): named profiles live under `[profile <name>]` sections in `~/.aws/config`, and **the credentials file must contain a section with the same bare name** — without it, transfer aborts with "do no have profile" before any request. `region` is required by the SDK; this tool additionally honours `endpoint_url` from the credentials section for custom backends:
+
+```ini
+; ~/.aws/config — profile settings (SDK v2 naming convention!)
+[default]
+region = ap-east-1
+
+[profile staging]           ; ← "profile " prefix is mandatory for named profiles here
+region = ap-east-1
+
+; ~/.aws/credentials — same bare name must exist; keys (+ optional endpoint_url) live here
+[staging]
+aws_access_key_id     = ...
+aws_secret_access_key = ...
+endpoint_url          = http://minio.example.net:9000   ; read from this file by design
+```
+
+```bash
+transfer -i dist/  -o "s3://"                               # default profile, first bucket, bucket root
+transfer -i dist/  -o s3://staging/builds                   # named profile under a key prefix
+transfer -i s3://prod/snapshots --bucket nightly -o ./out   # explicit pull with bucket override
+```
+
+### Jump host / SOCKS proxy
+
+Prefer the per-host `Proxy` directive (see [Proxies](#proxies)); the flag form applies one proxy to the current run:
+
+```bash
+transfer -x ssh://jump.example.com  -i sftp://192.0.2.30/dump -o ./out    # jump through a second SSH host
+transfer -i payload.tar.gz -x socks5://127.0.0.1:1080 -o ftp://198.51.100.7/uploads   # ...or via a local SOCKS entry
+```
+
+### Nightly daemon runs
+
+```bash
+transfer -d -i sftp://workbox/dumps/ -o /var/backups  # executes daily at 12:30; a missed slot rolls to the next day
+```
+
+## Resume & integrity
+
+- Every file is compared before writing: matching target → skipped; otherwise rewritten **or resumed**. Resume requires live verification that the target really is a prefix of the source (first 8 KiB read from both sides) — an unverified or foreign target can never be appended to.
+- Completed files are recorded in a JSON ledger beside the local side of the transfer: `<target dir>` on downloads, `<source dir>` on uploads; never in `$HOME`. Repeat runs skip records whose source signature (size + mtime) still matches — with zero reads. `TRANSFER_STATE_PATH` relocates it.
+- The ledger deletes itself after a fully successful run and survives interrupted or failed ones — exactly when the next attempt benefits from it. Without any ledger, plain size-based resume still works.
+- `state.json` is a reserved name: it is never enumerated as data, so stale ledgers in synced folders are not transferred.
+
+## Failure behavior & limitations
+
+sftp downloads self-heal across network drops: reconnect with exponential backoff, seek to the consumed offset and continue; progress never rewinds; keepalive probes every 15 s prevent idle disconnects. SSH's per-packet integrity turns wire errors into hard errors rather than silent corruption. Uploads fail fast on transport death — rerun the command and resume/verification take it from there. A run in which any file failed keeps its ledger for the next attempt; a clean run removes it.
+
+### Known limitations
+
+- The process exits 0 even when individual files fail (failures are logged as warnings). Until exit-code aggregation lands, drive automation from logs/ledger presence rather than exit status alone.
+- Files ≥10 MiB are checksummed by head+tail chunks; corruption strictly in the middle is not detected. Chunk-level digests are planned on top of the ledger schema (versioned for this).
+- A silently half-open TCP connection (peer vanishes without RST) surfaces only through OS retransmission timeouts; full resolution requires per-request deadlines in the sftp layer.
+- FTP shares one control connection across workers — use `-n 1` with FTP endpoints; local/sftp/http scale freely.
+- Concurrent processes sharing a ledger do not merge (last writer wins). Give each task its own directory, or set `TRANSFER_STATE_PATH` per process.
+
+## Development & CI
+
+```bash
+go build ./... && go vet ./...       # compile + static checks (CI enforces both)
+go test -race ./...                  # full unit suite, race-enabled
+./scripts/deploy_transfer_env.py     # optional: provisions a local FTP/HTTP/SFTP test environment
+                                     # (target via TRANSFER_TEST_* env vars; smoke matrix with md5 verification)
+```
+
+CI runs gofmt/vet/build and `go test -race` on ubuntu/macos, plus the five-target cross-compilation matrix for every push. See [CHANGELOG.md](CHANGELOG.md) for release history.

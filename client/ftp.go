@@ -28,12 +28,8 @@ func NewFtp(host *Proxy) *FtpClient {
 		host.Port = "21"
 	}
 
-	cfg := &FtpClient{Host: host}
-
-	if err := cfg.connect(); err != nil {
-		log.Fatal(err)
-	}
-	return cfg
+	// 纯构造不自连；连接统一由clientFromProxy单一入口执行（与sftp双拨同病修复：旧版在此自连后调用点又再连一次，每次白泄漏一个ServerConn）
+	return &FtpClient{Host: host}
 }
 
 // clientType 返回客户端类型

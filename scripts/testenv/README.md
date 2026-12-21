@@ -76,7 +76,7 @@ python3 scripts/deploy_transfer_env.py deploy --force-restart
 4. **校验**：下载产物的 md5 == manifest 中的 md5，且退出码为 0；
 5. 输出矩阵表：协议 × 文件 × 字节数 × 耗时 × MB/s × PASS/FAIL；任一失败整体退出码非零。
 
-注意：smoke 走的是"目标不存在→全新下载"路径（v0.2.3 起跳过校验探测的最快路径）；
+注意：smoke 走的是"目标不存在→全新下载"路径（当前版本已优化为跳过此类校验探测的最快路径）；
 断点续传 / 脏文件重写等场景由 Go 单测覆盖（`client/*_test.go`），如需 CLI 级复现见 §6。
 
 ## 5. 人工核验清单（建议按序执行）

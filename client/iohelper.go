@@ -5,7 +5,7 @@ import "io"
 /*
 copyBufferSize 传输复制的统一缓冲大小。
 
-选512KB的理由（A类优化，对应CHANGELOG [0.2.3]）：
+选512KB的理由：
   - pkg/sftp对len(b)>maxPacket(默认32KB)的ReadAt会自动拆分为多个READ请求并发流水线化
     （见pkg/sftp client.go ReadAt注释"overlapping round trip times"），高RTT链路下单次调用
     可携带16个包在途，突破 io.Copy 默认32KB缓冲造成的"每RTT仅一包"吞吐天花板；

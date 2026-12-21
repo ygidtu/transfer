@@ -72,16 +72,34 @@ func NewSftp(host, proxy *Proxy, rsa string, scp bool, concurrent int) *SftpClie
 		host.Port = "22"
 	}
 
-	client := &SftpClient{Host: host, SCP: scp, Concurrent: concurrent, rsa: rsa}
+	client := &SftpClient{Host: host, Proxy: proxy, SCP: scp, Concurrent: concurrent, rsa: rsa} // proxy必须装配进字段——旧版传入后被静默丢弃(字段恒nil)，connect()永远走直连分支，-x/--proxy从未生效（2026-12-15修复）
 	if proxy != nil && proxy.Scheme != "ssh" && proxy.Scheme != "socks5" {
 		log.Fatalf("sftp do not support %s proxy", proxy.Scheme)
 	}
 
-	if err := client.connect(); err != nil {
-		log.Fatal(err)
+	return client // 纯构造不自连；连接统一由clientFromProxy单一入口执行。旧版在此自连后调用点又再连一次——慢链路上白付两次握手且失败概率翻倍（2026-12-15修复）
+}
+
+/*
+defaultIdentityPath 解析默认私钥路径：显式指定的--rsa优先；否则取用户主目录下的.ssh/id_rsa。
+
+必须经os.UserHomeDir()而不是直读HOME环境变量——Windows惯例上没有HOME（对应用户目录是
+%USERPROFILE%，HOMEDRIVE+HOMEPATH为后备），旧实现 os.Getenv("HOME") 在Windows上得到空串，
+拼出相对路径".ssh/id_rsa"：公钥认证静默失效、只有密码可用（远端调试实锤的系统特异性缺陷）。
+os.UserHomeDir平台正确且与代码库其他位置一致（aws.go/hostconf.expandHome早已用它）。
+
+home无法解析时返回空串——调用方跳过默认密钥探测，让认证阶段给出明确错误而非读相对路径垃圾。
+*/
+func defaultIdentityPath(rsa string) string {
+	if rsa != "" {
+		return rsa
 	}
-	log.Infof("connected to %s", client.Host.Addr())
-	return client
+	home, err := os.UserHomeDir() // Unix→$HOME；Windows→%USERPROFILE%（后备HOMEDRIVE+HOMEPATH）
+	if err != nil || home == "" {
+		log.Debugf("cannot resolve user home directory; skipping default identity path")
+		return ""
+	}
+	return filepath.Join(home, ".ssh", "id_rsa")
 }
 
 /*
@@ -91,34 +109,33 @@ sshConfig 完成ssh认证和登录
 @rsa: 认证秘钥的地址
 */
 func sshConfig(username, password, rsa string) (*ssh.ClientConfig, error) {
-	idRsa := filepath.Join(os.Getenv("HOME"), ".ssh", "id_rsa")
-	if rsa != "" {
-		idRsa = rsa
-	}
+	idRsa := defaultIdentityPath(rsa)
 	var methods []ssh.AuthMethod
 
 	if password != "" {
 		log.Debugf("Auth through password")
 		methods = append(methods, ssh.Password(password))
-	} else if _, err := os.Stat(idRsa); !os.IsNotExist(err) {
-		log.Debugf("Auth through public key")
-		r, err := os.Open(idRsa)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open rsa file: %v", err)
-		}
-		key, err := io.ReadAll(r)
-		if err != nil {
-			return nil, fmt.Errorf("unable to read private key: %v", err)
-		}
+	} else if idRsa != "" {
+		if _, err := os.Stat(idRsa); !os.IsNotExist(err) {
+			log.Debugf("Auth through public key")
+			r, err := os.Open(idRsa)
+			if err != nil {
+				return nil, fmt.Errorf("failed to open rsa file: %v", err)
+			}
+			key, err := io.ReadAll(r)
+			if err != nil {
+				return nil, fmt.Errorf("unable to read private key: %v", err)
+			}
 
-		// Create the Signer for this private key.
-		signer, err := ssh.ParsePrivateKey(key)
-		if err != nil {
-			return nil, fmt.Errorf("unable to parse private key: %v", err)
-		}
+			// Create the Signer for this private key.
+			signer, err := ssh.ParsePrivateKey(key)
+			if err != nil {
+				return nil, fmt.Errorf("unable to parse private key: %v", err)
+			}
 
-		// Use the PublicKeys method for remote authentication.
-		methods = append(methods, ssh.PublicKeys(signer))
+			// Use the PublicKeys method for remote authentication.
+			methods = append(methods, ssh.PublicKeys(signer))
+		}
 	}
 
 	return &ssh.ClientConfig{
@@ -138,11 +155,11 @@ startKeepAlive x/crypto的ssh包没有内置keepalive（ClientConfig也不提供
 彻底解决需要支持per-request context的sftp实现（技术路线中的后续项）。
 */
 func (cliConf *SftpClient) startKeepAlive() {
+	c := cliConf.sshClient // spawn时绑定当前连接；重连会为新链路另生实例，旧的对死传输探测失败后≤15s内自退——避免"每次重连留下一个跟着字段漂移到新客户端而永不死亡的goroutine"式保活增殖
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
-			c := cliConf.sshClient // 单次快照，避免与close竞态读取多字段
 			if c == nil {
 				return
 			}
@@ -191,6 +208,12 @@ func (_ *SftpClient) clientType() TransferClientType {
 
 // connect 连接至ssh服务器
 func (cliConf *SftpClient) connect() error {
+
+	// 断线后重建连接时先在网络层掐掉旧会话：本地Close不等待任何网络往返，死传输上滞留的sftp请求会随通道关闭而快速失败。
+	// 刻意不调用sftp层的优雅close——黑洞期发SSH_FXP_CLOSE要等一个永远不会来的应答，会在重连路径自身引入新的挂起点。
+	if cliConf.sshClient != nil {
+		_ = cliConf.sshClient.Close()
+	}
 
 	if cliConf.Proxy == nil {
 		client, err := sshClient(cliConf.Host, cliConf.rsa)
@@ -241,22 +264,25 @@ func (cliConf *SftpClient) connect() error {
 		cliConf.sshClient = client
 	}
 
-	client, err := sftp.NewClient(cliConf.sshClient)
+	// 修复：旧实现无条件先建一个普通sftp客户端，SCP分支再建并发版并丢弃前者——
+	// pkg/sftp每次NewClient都会在SSH连接上开一个新的session channel，被丢弃的那个从不Close，
+	// 即--scp模式下每次connect/重连泄漏一个会话。现在按模式只构造一次。
+	var client *sftp.Client
+	var err error
+	if cliConf.SCP {
+		log.Infof("Running on SCP mode")
+		client, err = sftp.NewClient(cliConf.sshClient, sftp.UseConcurrentWrites(true), sftp.UseConcurrentReads(true))
+	} else {
+		client, err = sftp.NewClient(cliConf.sshClient)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to create client: %s", err)
 	}
 
-	if cliConf.SCP {
-		log.Infof("Running on SCP mode")
-		client, err = sftp.NewClient(cliConf.sshClient, sftp.UseConcurrentWrites(true), sftp.UseConcurrentReads(true))
-		if err != nil {
-			return fmt.Errorf("failed to create client: %s", err)
-		}
-	}
-
 	cliConf.sftpClient = client
-	cliConf.startKeepAlive() // 三条拨号路径共用：连接建立完成后统一启动保活探测
+	cliConf.startKeepAlive() // 三条拨号路径共用：为当前链路spawn绑定它的keepalive实例；旧实例探测失败后自退（见startKeepAlive）
 
+	log.Infof("connected to %s", cliConf.Host.Addr()) // 随"单一入口连接"改造自NewSftp移入；会话自愈重建时与ensureReconnected的restored日志并存，皆信息性、无害
 	return err
 }
 
