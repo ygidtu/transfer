@@ -173,6 +173,14 @@ func (l *LocalClient) listFiles(file *File) (FileList, error) {
 		files.Total += file.Size
 	} else if file.Path != "" {
 		err = filepath.Walk(file.Path, func(p string, info os.FileInfo, err error) error {
+			// Walk契约：lstat/ReadDir失败的条目会以(info==nil或info!=nil, err!=nil)回调。
+			// 旧实现直接解引用info.Name()——带--skip时任何stat失败即空指针崩溃；不带--skip时
+			// 该条目也被静默当作不存在，目录同步不完整却无任何日志痕迹。现在统一告警后跳过。
+			if err != nil {
+				log.Warnf("walk entry skipped: %v", err)
+				return nil
+			}
+
 			if opt.Skip && info.Name() != "./" && info.Name() != "." {
 				if strings.HasPrefix(info.Name(), ".") {
 					if info.IsDir() {

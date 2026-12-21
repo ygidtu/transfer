@@ -1,6 +1,7 @@
 package client
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -55,4 +56,37 @@ func mustAbs(t *testing.T, p string) string {
 		t.Fatal(err)
 	}
 	return abs
+}
+
+/*
+TestDefaultIdentityPath 默认私钥路径解析（sftp公钥认证的系统兼容性回归）：
+
+旧实现 os.Getenv("HOME")+".ssh/id_rsa" 在Windows上得到空串拼出的相对路径——公钥认证静默失效。
+修复后必须经os.UserHomeDir()（Unix→$HOME；Windows→%USERPROFILE%），且home不可解析时返回空串，
+绝不产出".ssh/id_rsa"这类相对垃圾。本断言跨平台成立：happy path以当前环境实际UserHomeDir为基准。
+*/
+func TestDefaultIdentityPath(t *testing.T) {
+	setupFixturesLog(t) // home失败分支会写Debug日志
+
+	// 显式指定优先（--rsa/config IdentityFile链路一致性）
+	if got := defaultIdentityPath("/custom/key.pem"); got != "/custom/key.pem" {
+		t.Fatalf("explicit path not honored: %q", got)
+	}
+
+	// happy path：与os.UserHomeDir的当前结果逐字一致（平台差异由stdlib吸收）
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		want := filepath.Join(home, ".ssh", "id_rsa")
+		if got := defaultIdentityPath(""); got != want {
+			t.Fatalf("default path = %q, want %q", got, want)
+		}
+	}
+
+	// home不可解析：必须返回空串而非相对路径（Unix语义下清空HOME即可构造；Windows跳过该分支）
+	if runtime.GOOS == "windows" {
+		return
+	}
+	t.Setenv("HOME", "") // os.UserHomeDir对空$HOME报错——模拟无法解析用户目录的环境
+	if got := defaultIdentityPath(""); got != "" {
+		t.Fatalf("unresolvable home must yield empty path, got %q (relative-path regression)", got)
+	}
 }

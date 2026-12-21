@@ -129,6 +129,7 @@ func clientFromProxy(host, proxy *Proxy, bucket string) (Client, error) {
 		return nil, err
 	}
 
+	// 唯一连接入口：各构造函数均为纯构造不自连；失败在此统一以error上行，交由main的退出路径处理
 	err = client.connect()
 	return client, err
 }
@@ -150,24 +151,32 @@ func InitClient(option *base.Options) (*Transfer, error) {
 	resolveEndpoint := func(p *Proxy) {
 		applyHostDefaults(p, hostEntries)
 		applyEnvDefaults(p)
+		applyDefaultSSHUser(p) // ssh零配置语义保留：显式来源全部落空后才兜底OS用户
 	}
+	// pickProxy 按端点选代理（优先级见pickEndpointProxy）：config的Host块Proxy指令 > -x > $TRANSFER_PROXY。
+	// 旧版"全局单一proxy变量共享三处客户端"由此升级为每端点独立解析，直连语义在无任何来源时保持不变。
+	pickProxy := func(p *Proxy) (*Proxy, error) { return pickEndpointProxy(p, hostEntries, opt.Proxy) }
 
-	var proxy *Proxy
-	if opt.Proxy != "" {
-		proxy, err = CreateProxy(opt.Proxy)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode proxy: %v", err)
+	// parseEndpoint 统一端点入口：具名别名（alias:/path 或裸alias命中配置块）优先展开；
+	// 其余输入走既有URI/本地路径语义——两种世界互不干扰，别名错误绝不回落成本地路径。
+	parseEndpoint := func(raw string) (*Proxy, error) {
+		if p, handled, aerr := resolveEndpointAlias(raw, hostEntries); handled || aerr != nil {
+			return p, aerr
 		}
-		resolveEndpoint(proxy)
+		return CreateProxy(localFileURIIfNeeded(raw))
 	}
 
-	sourceP, err := CreateProxy(localFileURIIfNeeded(opt.Source))
+	sourceP, err := parseEndpoint(opt.Source)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode source path: %v", err)
 	}
 	resolveEndpoint(sourceP)
 
-	sourceClient, err := clientFromProxy(sourceP, proxy, opt.Bucket)
+	sourceProxy, err := pickProxy(sourceP)
+	if err != nil {
+		return nil, fmt.Errorf("proxy for source endpoint: %v", err)
+	}
+	sourceClient, err := clientFromProxy(sourceP, sourceProxy, opt.Bucket)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create client for source path: %v", err)
 	}
@@ -186,22 +195,38 @@ func InitClient(option *base.Options) (*Transfer, error) {
 			return nil, fmt.Errorf("failed to decode server host url: %v", err)
 		}
 		resolveEndpoint(server)
-		serverClient, err := clientFromProxy(server, proxy, "")
+		serverProxy, err := pickProxy(server)
+		if err != nil {
+			return nil, fmt.Errorf("proxy for server endpoint: %v", err)
+		}
+		serverClient, err := clientFromProxy(server, serverProxy, "")
+		if err != nil {
+			return nil, fmt.Errorf("failed to create client for server endpoint: %v", err)
+		}
 		source, err = NewFile(sourceP.Path, serverClient)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get source via server endpoint: %v", err)
+		}
 
 		return &Transfer{concurrent: option.Concurrent, source: source}, nil
 	} else {
+		// 库级同构契约：传输模式必须有target（CLI gate之外的第二道防线，直调InitClient的调用方同样受保护）；
+		// server模式已在上面提前返回，不会走到这里。旧版的"空target默认为source"是gate放行的死代码，移除。
 		if opt.Target == "" {
-			opt.Target = opt.Source
+			return nil, fmt.Errorf("please set target file/directory")
 		}
 
-		targetP, err := CreateProxy(localFileURIIfNeeded(opt.Target))
+		targetP, err := parseEndpoint(opt.Target)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode target path: %v", err)
 		}
 		resolveEndpoint(targetP)
 
-		targetClient, err := clientFromProxy(targetP, proxy, opt.Bucket)
+		targetProxy, err := pickProxy(targetP)
+		if err != nil {
+			return nil, fmt.Errorf("proxy for target endpoint: %v", err)
+		}
+		targetClient, err := clientFromProxy(targetP, targetProxy, opt.Bucket)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create client for target path: %v", err)
 		}

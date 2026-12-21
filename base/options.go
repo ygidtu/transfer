@@ -56,7 +56,7 @@ func InitOptions() *Options {
 	opt.opt.StringVar(&opt.Config, "config", "", opt.opt.Alias("c"),
 		opt.opt.Description("path to an ssh/config-style credentials file (username/password/port/identity per host); \nsearched also via TRANSFER_CONFIG env and ./transfer.conf when omitted"))
 	opt.opt.StringVar(&opt.IdRsa, "rsa", "", opt.opt.Alias("r"),
-		opt.opt.Description("path to private key file (default ~/.ssh/id_rsa; a config IdentityFile takes precedence when this flag is not set)"))
+		opt.opt.Description("path to private key file (default ~/.ssh/id_rsa; a matching config block's IdentityFile always takes precedence over this flag)"))
 	opt.opt.IntVar(&opt.Concurrent, "n-jobs", 1, opt.opt.Alias("n"),
 		opt.opt.Description("number of threads to use"))
 

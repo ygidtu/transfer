@@ -189,7 +189,9 @@ func (transfer *Transfer) Transfer(src *File, dst *File) error {
 
 	if !valid {
 		if dst.Source() == Aws && src.Source() != Local || src.Source() == Aws && dst.Source() != Local {
-			log.Fatalf("the aws only can transfer data with local, not %v %v", src.Source(), dst.Source())
+			// 修复：worker goroutine里log.Fatalf会绕过失败计数直接杀进程（一个坏文件对连坐全部）。
+			// 改为返回普通错误——计入本轮failed、账本保留，其余文件照常传完。
+			return fmt.Errorf("aws only can transfer data with local, not %s %s", src.Source(), dst.Source())
 		}
 
 		if !exists && filepath.Dir(dst.Path) != "/" {

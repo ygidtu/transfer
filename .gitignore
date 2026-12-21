@@ -9,3 +9,12 @@ __pycache__/
 
 # editor/OS noise
 .DS_Store
+
+# agent/IDE tool directories (local tooling, never part of the repo)
+.agents/
+.lingma/
+.continue/
+.codebuddy/
+
+# skill installer bookkeeping (local tooling)
+skills-lock.json
